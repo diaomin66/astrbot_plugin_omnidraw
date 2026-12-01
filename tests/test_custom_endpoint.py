@@ -2196,8 +2196,8 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("API密钥", serialized_page)
 
         plugin._restore_masked_api_keys(page_config)
-        self.assertEqual(page_config["providers"][0]["api_keys"], ["legacy-image-secret"])
-        self.assertEqual(page_config["video_providers"][0]["api_keys"], ["legacy-video-secret"])
+        self.assertEqual(page_config["providers"][0]["api_keys"], "legacy-image-secret")
+        self.assertEqual(page_config["video_providers"][0]["api_keys"], "legacy-video-secret")
 
     def test_canonical_empty_api_keys_do_not_resurrect_legacy_secret(self):
         plugin = object.__new__(OmniDrawPlugin)
@@ -2272,7 +2272,7 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
 
         payload = {"providers": [{"id": "node_1", "api_keys": masked}]}
         plugin._restore_masked_api_keys(payload)
-        self.assertEqual(payload["providers"][0]["api_keys"], ["secret-key-one", "secret-key-two"])
+        self.assertEqual(payload["providers"][0]["api_keys"], "secret-key-one\nsecret-key-two")
 
     def test_page_config_restores_reordered_and_deleted_masked_api_keys_by_suffix(self):
         plugin = object.__new__(OmniDrawPlugin)
@@ -2295,7 +2295,7 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             payload["providers"][0]["api_keys"],
-            ["secret-key-3333", "secret-key-1111"],
+            "secret-key-3333\nsecret-key-1111",
         )
 
     def test_page_config_restores_duplicate_mask_suffixes_without_reusing_old_key(self):
@@ -2319,7 +2319,7 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             payload["providers"][0]["api_keys"],
-            ["first-secret-same", "second-secret-same"],
+            "first-secret-same\nsecond-secret-same",
         )
 
     def test_native_config_refresh_persists_previous_config_when_runtime_apply_fails(self):
