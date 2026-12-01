@@ -512,7 +512,11 @@ class OmniDrawPlugin(Star):
                             restored.append(unmatched_old_keys.pop(matched_index))
                     else:
                         restored.append(key)
-                provider["api_keys"] = restored
+                # The schema declares api_keys as text (a string), so writing the
+                # list back makes the dashboard reject the whole plugin config with
+                # "expected string, got list". Join here and keep the page payload
+                # identical to what the schema expects.
+                provider["api_keys"] = "\n".join(restored)
                 provider.pop("api_keys_configured", None)
 
     def _sync_native_active_persona_upload(self, config: Dict[str, Any]) -> None:
