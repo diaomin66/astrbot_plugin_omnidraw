@@ -45,6 +45,12 @@ RESERVED_PROVIDER_PARAMETER_KEYS = frozenset(
     }
 )
 
+# 参考图参数由 get_reference_images() 消费，属于插件内部字段。
+# 它们同样不能透传给上游，但不该按「误传的保留参数」告警。
+REFERENCE_PROVIDER_KWARG_KEYS = frozenset(
+    {"user_ref", "user_refs", "persona_ref", "persona_refs"}
+)
+
 
 def normalize_base_url(base_url: str) -> str:
     value = str(base_url or "").strip()
@@ -431,7 +437,7 @@ def convert_openai_image_size_kwargs(
                 size_found = True
     prefix = f"[{provider_id}] " if provider_id else ""
     if str(size or "").strip() and str(size).strip().lower() != "auto":
-        logger.warning(prefix + f"已忽略 aspect_ratio，已显式指定 size: {size}")
+        logger.info(prefix + f"已忽略 aspect_ratio，已显式指定 size: {size}")
         converted["size"] = size
         return converted
     size_text = aspect_ratio_to_size(ratio)
@@ -824,6 +830,11 @@ class BaseProvider(ABC):
         return next_api_key(self.config.id, self._api_keys, scope=scope)
 
     def filter_api_kwargs(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if str(key).casefold() not in REFERENCE_PROVIDER_KWARG_KEYS
+        }
         if is_gif_request(kwargs):
             if not provider_supports_gif(self.config):
                 raise ValueError("GIF 需要 gpt-image-2.6-sunburst/flare 的 Images API 节点。")

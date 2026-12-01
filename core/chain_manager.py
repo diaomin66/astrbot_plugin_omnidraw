@@ -2,7 +2,7 @@
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Dict
 
 import aiohttp
 from astrbot.api import logger
@@ -10,6 +10,7 @@ from ..constants import APIType
 from ..models import PluginConfig
 from ..providers import create_provider
 from .image_options import is_gif_request, normalize_gif_options, provider_supports_gif
+from .default_params import parse_default_params
 
 
 @dataclass(frozen=True)
@@ -34,20 +35,94 @@ class ChainManager:
         override = kwargs.get("model") if isinstance(kwargs, dict) else None
         return str(override or default_model or "").strip()
 
+    # 节点级默认档位：配置字段 -> 实际请求参数
+    PROVIDER_DEFAULT_PARAMETERS = (
+        ("default_quality", "quality"),
+        ("default_background", "background"),
+        ("default_output_format", "output_format"),
+    )
+    # 只有标准生图与自定义端点的请求体会接受这些档位；透传给对话/Gemini 通道会被上游
+    # 当成未知参数拒绝（gpt-image 系对未知字段直接 400），所以按协议类型收窄。
+    PROVIDER_DEFAULT_PARAMETER_API_TYPES = (APIType.OPENAI_IMAGE, APIType.CUSTOM_ENDPOINT)
+
     def _apply_provider_defaults(self, provider_config: Any, kwargs: Any) -> dict:
         request_kwargs = dict(kwargs or {})
         if is_gif_request(request_kwargs):
             # Static default sizes can exceed the separate GIF frame/pixel budget.
             return normalize_gif_options(request_kwargs)
-        if str(request_kwargs.get("size", "") or "").strip():
-            return request_kwargs
-        if str(request_kwargs.get("resolution", "") or "").strip():
-            return request_kwargs
 
-        default_size = str(getattr(provider_config, "default_size", "") or "").strip()
-        if default_size:
+        # 节点默认参数串（--key value），新增档位不必再改插件。
+        defaults = parse_default_params(getattr(provider_config, "default_params", ""))
+
+        def _explicit(key: str) -> bool:
+            return bool(str(request_kwargs.get(key, "") or "").strip())
+
+        # size 只走这一处：无论是否生效都要从自由参数串里取走，避免后面当成自定义参数再透传一次。
+        default_size = str(
+            defaults.pop("size", "") or getattr(provider_config, "default_size", "") or ""
+        ).strip()
+        # 调用方给了 aspect_ratio 时不要补默认 size：否则比例请求会被默认尺寸顶掉，
+        # 换算环节看到已有 size 就会丢弃 aspect_ratio，最终出一张方向错误的图。
+        if (
+            default_size
+            and not _explicit("size")
+            and not _explicit("resolution")
+            and not _explicit("aspect_ratio")
+        ):
             request_kwargs["size"] = default_size
+
+        api_type = str(getattr(provider_config, "api_type", "") or "").strip()
+        if api_type in self.PROVIDER_DEFAULT_PARAMETER_API_TYPES:
+            for field_name, parameter in self.PROVIDER_DEFAULT_PARAMETERS:
+                from_params = defaults.pop(parameter, "")
+                # 调用方显式传入的参数优先于节点默认值。
+                if _explicit(parameter):
+                    continue
+                default_value = str(from_params or getattr(provider_config, field_name, "") or "").strip()
+                if default_value:
+                    request_kwargs[parameter] = default_value
+            # 其余自定义参数原样透传，节点默认串里写了什么就发什么。
+            for key, value in defaults.items():
+                if not _explicit(key):
+                    request_kwargs[key] = value
         return request_kwargs
+
+    def _default_injected_params(self, provider_config: Any, kwargs: Any) -> Dict[str, str]:
+        """该节点会为本次请求补上的默认档位（只含调用方没显式传的键）。"""
+        merged = self._apply_provider_defaults(provider_config, kwargs)
+        explicit = dict(kwargs or {})
+        return {
+            str(key): str(value)
+            for key, value in merged.items()
+            if key not in explicit and str(value or "").strip()
+        }
+
+    def preview_provider_defaults(self, chain_name: str, kwargs: Any) -> Dict[str, str]:
+        """预演链路首个可用节点会注入的默认参数，供生成前的提示消息计数。
+
+        规则与 _apply_provider_defaults 一致；若首个节点失败切到备用节点，
+        最终生效值可能不同，这里只用于「附加参数」的提前展示。
+        """
+        kwargs = normalize_gif_options(kwargs)
+        gif_requested = is_gif_request(kwargs)
+        for provider_id in self.config.chains.get(chain_name) or []:
+            provider_id = str(provider_id).strip()
+            if not provider_id:
+                continue
+            provider_config = self.config.get_provider(provider_id)
+            if not provider_config:
+                continue
+            if gif_requested and not provider_supports_gif(provider_config):
+                continue
+            if (
+                (not provider_config.base_url or not provider_config.model)
+                and provider_config.api_type != APIType.GEMINI_OFFICIAL
+            ):
+                continue
+            if not provider_config.has_api_key:
+                continue
+            return self._default_injected_params(provider_config, kwargs)
+        return {}
 
     async def run_chain_with_metadata(self, chain_name: str, prompt: str, **kwargs: Any) -> ChainRunResult:
         kwargs = normalize_gif_options(kwargs)

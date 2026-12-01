@@ -40,6 +40,10 @@ class ProviderConfig:
     model: str
     timeout: float
     default_size: str = ""
+    default_quality: str = ""
+    default_background: str = ""
+    default_output_format: str = ""
+    default_params: str = ""
     available_models: List[str] = field(default_factory=list)
 
     @property
@@ -390,6 +394,25 @@ def _normalize_api_type(value: Any, is_video: bool) -> str:
     return APIType.OPENAI_IMAGE
 
 
+def _merge_provider_default_params(raw_provider: Dict[str, Any]) -> str:
+    """节点默认参数串；旧版本的单字段（尺寸/画质/背景/格式）会折叠进来。"""
+    explicit = _normalize_optional_text(raw_provider.get("default_params", ""))
+    if explicit:
+        return explicit
+    pairs = []
+    legacy = (
+        ("size", raw_provider.get("default_size", raw_provider.get("default_resolution", ""))),
+        ("quality", raw_provider.get("default_quality", "")),
+        ("background", raw_provider.get("default_background", "")),
+        ("output_format", raw_provider.get("default_output_format", "")),
+    )
+    for parameter, value in legacy:
+        text = _normalize_optional_text(value)
+        if text:
+            pairs.append("--%s %s" % (parameter, text))
+    return ", ".join(pairs)
+
+
 def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
     if not isinstance(raw_provider, dict):
         raw_provider = {}
@@ -428,6 +451,10 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
             maximum=3600.0,
         ),
         default_size=_normalize_optional_text(raw_provider.get("default_size", raw_provider.get("default_resolution", ""))),
+        default_quality=_normalize_optional_text(raw_provider.get("default_quality", "")),
+        default_background=_normalize_optional_text(raw_provider.get("default_background", "")),
+        default_output_format=_normalize_optional_text(raw_provider.get("default_output_format", "")),
+        default_params=_merge_provider_default_params(raw_provider),
         available_models=available_models,
     )
 
@@ -445,6 +472,7 @@ def _normalize_provider_configs(config_dict: Dict[str, Any], key: str, is_video:
         raw_provider["api_type"] = provider.api_type
         raw_provider["model"] = provider.model
         raw_provider["available_models"] = list(provider.available_models)
+        raw_provider["default_params"] = provider.default_params
         normalized_raw.append(raw_provider)
         providers.append(provider)
     config_dict[key] = normalized_raw

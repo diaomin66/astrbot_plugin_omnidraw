@@ -77,13 +77,13 @@ class PageBackendTest(unittest.IsolatedAsyncioTestCase):
         seed = {
             "providers": [{
                 "id": "image-node", "api_type": "gemini_official", "base_url": "https://relay.example/v1beta",
-                "model": "gemini-image", "api_keys": ["private-image-1111", "private-image-2222"],
+                "model": "gemini-image", "api_keys": "private-image-1111\nprivate-image-2222",
                 "available_models": ["gemini-image", "alternate-model"], "timeout": 180,
                 "extension": {"preserve": "node-value"},
             }],
             "video_providers": [{
                 "id": "video-node", "api_type": "async_task", "base_url": "https://video.example/v1",
-                "model": "video-model", "api_keys": ["private-video-3333"], "timeout": 300,
+                "model": "video-model", "api_keys": "private-video-3333", "timeout": 300,
             }],
             "persona_config": {
                 "active_persona_id": "alpha", "extension": "persona-value",

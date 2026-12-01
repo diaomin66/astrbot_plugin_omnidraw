@@ -512,7 +512,11 @@ class OmniDrawPlugin(Star):
                             restored.append(unmatched_old_keys.pop(matched_index))
                     else:
                         restored.append(key)
-                provider["api_keys"] = restored
+                # _conf_schema.json declares api_keys as text (a string). Writing the
+                # list back makes the dashboard reject the whole plugin config with
+                # "expected string, got list". Join here; every reader (_api_key_lines,
+                # _split_csv_or_lines and the page textarea) already accepts both forms.
+                provider["api_keys"] = "\n".join(restored)
                 provider.pop("api_keys_configured", None)
 
     def _sync_native_active_persona_upload(self, config: Dict[str, Any]) -> None:
@@ -2684,6 +2688,26 @@ class OmniDrawPlugin(Star):
     def _format_pending_message(self, template: str, default: str, **values: Any) -> str:
         return self._format_reply_message(template, default, **values)
 
+    def _preview_default_params(self, session: Any, chain_name: str, kwargs: Any) -> Dict[str, Any]:
+        """生成前预演节点默认注入的档位；仅用于提示消息，失败不影响出图。"""
+        try:
+            preview = getattr(ChainManager(self.plugin_config, session), "preview_provider_defaults", None)
+            if not callable(preview):
+                return {}
+            return dict(preview(chain_name, kwargs) or {})
+        except Exception:
+            logger.warning("[OmniDraw] 预演节点默认参数失败，已忽略。", exc_info=True)
+            return {}
+
+    @staticmethod
+    def _format_param_count_line(total: Any, default_params: Any) -> str:
+        """「附加参数」计数行：后台节点默认注入的档位同样算作附加参数。"""
+        line = "⚙️ 附加参数：%s 个" % total
+        defaults = default_params if isinstance(default_params, dict) else {}
+        if defaults:
+            line += "（默认 %s）" % len(defaults)
+        return line
+
     def _preset_items(self) -> List[tuple]:
         presets = getattr(self.plugin_config, "presets", {}) or {}
         return [
@@ -3721,7 +3745,9 @@ class OmniDrawPlugin(Star):
                 kwargs.update(extra_kwargs)
                 kwargs = self._sanitize_generation_kwargs(kwargs)
                 prompt = self._build_preset_generation_prompt(base_prompt, extra_prompt)
-                param_count = len(kwargs)
+                default_params = self._preview_default_params(session, "text2img", kwargs)
+                user_param_count = len(kwargs)
+                param_count = user_param_count + len(default_params)
                 if safe_refs:
                     kwargs["user_refs"] = safe_refs
                 leased_paths = self._lease_cache_paths(safe_refs)
@@ -3733,10 +3759,12 @@ class OmniDrawPlugin(Star):
                     prompt=prompt,
                     ref_count=len(safe_refs),
                     param_count=param_count,
+                    user_param_count=user_param_count,
+                    default_param_count=len(default_params),
                     persona_name=self.plugin_config.persona_name,
                 )
                 if self.plugin_config.verbose_report:
-                    msg += f"\n📝 宏对应提示词: {prompt}\n⚙️ 附加参数：{param_count} 个"
+                    msg += f"\n📝 宏对应提示词: {prompt}\n{self._format_param_count_line(param_count, default_params)}"
                     if extra_prompt:
                         msg += f"\n➕ 追加规则：{extra_prompt}"
                     msg += f"\n🖼️ 实际参考图：{len(safe_refs)} 张"
@@ -3842,7 +3870,9 @@ class OmniDrawPlugin(Star):
                         "根据参考图生成连贯的 GIF 动图，保持主体一致并呈现自然动作。"
                         if is_gif_request(kwargs) else "根据参考图生成一张自然、清晰、符合原图语义的图片。"
                     )
-                param_count = len(kwargs)
+                default_params = self._preview_default_params(session, "text2img", kwargs)
+                user_param_count = len(kwargs)
+                param_count = user_param_count + len(default_params)
                 if safe_refs:
                     kwargs["user_refs"] = safe_refs
                 leased_paths = self._lease_cache_paths(safe_refs)
@@ -3854,10 +3884,12 @@ class OmniDrawPlugin(Star):
                     prompt=prompt,
                     ref_count=len(safe_refs),
                     param_count=param_count,
+                    user_param_count=user_param_count,
+                    default_param_count=len(default_params),
                     persona_name=self.plugin_config.persona_name,
                 )
                 if self.plugin_config.verbose_report:
-                    msg += f"\n📝 最终提示词: {prompt}\n⚙️ 附加参数：{param_count} 个\n🖼️ 实际参考图：{len(safe_refs)} 张"
+                    msg += f"\n📝 最终提示词: {prompt}\n{self._format_param_count_line(param_count, default_params)}\n🖼️ 实际参考图：{len(safe_refs)} 张"
                 pending_result = await self._send_plain_message(event, msg)
                 if pending_result is not None:
                     yield pending_result
@@ -3931,6 +3963,10 @@ class OmniDrawPlugin(Star):
                         extra_kwargs.pop("persona_ref", None)
                 leased_paths = self._lease_cache_paths(safe_refs)
 
+                chain_to_use = "selfie" if self.plugin_config.chains.get("selfie") else "text2img"
+                default_params = self._preview_default_params(session, chain_to_use, extra_kwargs)
+                user_param_count = len(kwargs)
+                param_count = user_param_count + len(default_params)
                 msg = self._format_pending_message(
                     self.plugin_config.selfie_pending_message,
                     DEFAULT_SELFIE_PENDING_MESSAGE,
@@ -3938,17 +3974,18 @@ class OmniDrawPlugin(Star):
                     prompt=final_prompt,
                     user_input=user_input,
                     ref_count=len(safe_refs),
-                    param_count=len(kwargs),
+                    param_count=param_count,
+                    user_param_count=user_param_count,
+                    default_param_count=len(default_params),
                     persona_name=self.plugin_config.persona_name,
                 )
                 if self.plugin_config.verbose_report:
-                    msg += f"\n📝 构建提示词: {final_prompt}\n⚙️ 附加参数：{len(kwargs)} 个\n🖼️ 实际参考图：{len(safe_refs)} 张"
+                    msg += f"\n📝 构建提示词: {final_prompt}\n{self._format_param_count_line(param_count, default_params)}\n🖼️ 实际参考图：{len(safe_refs)} 张"
                 pending_result = await self._send_plain_message(event, msg)
                 if pending_result is not None:
                     yield pending_result
 
                 try:
-                    chain_to_use = "selfie" if self.plugin_config.chains.get("selfie") else "text2img"
                     chain_manager = ChainManager(self.plugin_config, session)
                     result = await chain_manager.run_chain_with_metadata(chain_to_use, final_prompt, **extra_kwargs)
                 finally:

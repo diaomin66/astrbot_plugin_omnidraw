@@ -105,13 +105,13 @@
       "draw_pending_message": {
         "description": "/画 与宏指令等待回复",
         "type": "text",
-        "hint": "支持占位符：{command}、{prompt}、{ref_count}、{param_count}、{persona_name}。",
+        "hint": "支持占位符：{command}、{prompt}、{ref_count}、{param_count}（含节点默认）、{user_param_count}、{default_param_count}、{persona_name}。",
         "default": "🎨 收到灵感，正在绘制..."
       },
       "selfie_pending_message": {
         "description": "/自拍 等待回复",
         "type": "text",
-        "hint": "支持占位符：{persona_name}、{user_input}、{prompt}、{ref_count}、{param_count}、{command}。",
+        "hint": "支持占位符：{persona_name}、{user_input}、{prompt}、{ref_count}、{param_count}（含节点默认）、{user_param_count}、{default_param_count}、{command}。",
         "default": "ℹ️ 正在为「{persona_name}」生成自拍，请稍候..."
       },
       "draw_error_message": {
@@ -210,10 +210,10 @@
             "hint": "图片建议 120-300；较慢接口可调高。",
             "default": 60
           },
-          "default_size": {
-            "description": "默认尺寸",
-            "type": "string",
-            "hint": "留空使用调用参数或模型默认值。填写后，该节点每次调用默认使用此尺寸，例如 1024x1024；调用时传入 size 或 resolution 会优先生效。",
+          "default_params": {
+            "description": "默认参数",
+            "type": "text",
+            "hint": "该节点每次调用默认带上的参数，语法与指令附加参数一致，例如：--size 3840x2160, --quality max, --background transparent, --output_format png。逗号、分号或换行分隔，新增参数直接写在这里即可。生成时手动传入的同名参数优先；GIF 请求不叠加静态尺寸；仅标准生图与自定义端点会带上除 size 外的参数。",
             "default": ""
           }
         }
