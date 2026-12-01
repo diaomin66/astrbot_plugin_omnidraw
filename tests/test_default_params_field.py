@@ -17,6 +17,7 @@ ProviderConfig = fixtures.ProviderConfig
 ChainManager = fixtures.ChainManager
 models_module = fixtures.models_module
 parse_default_params = fixtures.chain_manager_module.parse_default_params
+convert_openai_image_size_kwargs = fixtures.base_module.convert_openai_image_size_kwargs
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "_conf_schema.json"
 
@@ -120,6 +121,26 @@ class DefaultParamsInjectionTest(unittest.TestCase):
     def test_params_string_beats_legacy_fields(self):
         provider = make_provider(default_params="--quality low", default_quality="high")
         self.assertEqual(self.apply(provider)["quality"], "low")
+
+    def test_aspect_ratio_skips_default_size(self):
+        """调用方给了比例就不要补默认尺寸，否则换算环节会把比例丢掉。"""
+        provider = make_provider(default_params="--size 3840x2160, --quality max")
+        result = self.apply(provider, aspect_ratio="9:16")
+        self.assertNotIn("size", result)
+        self.assertEqual(result["quality"], "max")
+        final = convert_openai_image_size_kwargs(result, provider.id)
+        self.assertEqual(final["size"], "576x1024")
+
+    def test_explicit_size_still_beats_aspect_ratio(self):
+        provider = make_provider(default_params="--size 3840x2160")
+        result = self.apply(provider, aspect_ratio="9:16", size="1080x1920")
+        self.assertEqual(result["size"], "1080x1920")
+        final = convert_openai_image_size_kwargs(result, provider.id)
+        self.assertEqual(final["size"], "1080x1920")
+
+    def test_default_size_applies_without_ratio(self):
+        provider = make_provider(default_params="--size 3840x2160")
+        self.assertEqual(self.apply(provider)["size"], "3840x2160")
 
     def test_preview_reports_injected_params(self):
         provider = make_provider(default_params="--quality high, --background transparent")

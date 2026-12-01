@@ -61,7 +61,14 @@ class ChainManager:
         default_size = str(
             defaults.pop("size", "") or getattr(provider_config, "default_size", "") or ""
         ).strip()
-        if default_size and not _explicit("size") and not _explicit("resolution"):
+        # 调用方给了 aspect_ratio 时不要补默认 size：否则比例请求会被默认尺寸顶掉，
+        # 换算环节看到已有 size 就会丢弃 aspect_ratio，最终出一张方向错误的图。
+        if (
+            default_size
+            and not _explicit("size")
+            and not _explicit("resolution")
+            and not _explicit("aspect_ratio")
+        ):
             request_kwargs["size"] = default_size
 
         api_type = str(getattr(provider_config, "api_type", "") or "").strip()
