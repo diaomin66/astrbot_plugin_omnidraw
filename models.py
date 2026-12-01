@@ -40,6 +40,9 @@ class ProviderConfig:
     model: str
     timeout: float
     default_size: str = ""
+    default_quality: str = ""
+    default_background: str = ""
+    default_output_format: str = ""
     available_models: List[str] = field(default_factory=list)
 
     @property
@@ -428,6 +431,9 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
             maximum=3600.0,
         ),
         default_size=_normalize_optional_text(raw_provider.get("default_size", raw_provider.get("default_resolution", ""))),
+        default_quality=_normalize_optional_text(raw_provider.get("default_quality", "")),
+        default_background=_normalize_optional_text(raw_provider.get("default_background", "")),
+        default_output_format=_normalize_optional_text(raw_provider.get("default_output_format", "")),
         available_models=available_models,
     )
 
