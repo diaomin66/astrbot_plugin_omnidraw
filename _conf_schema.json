@@ -215,6 +215,24 @@
             "type": "string",
             "hint": "留空使用调用参数或模型默认值。填写后，该节点每次调用默认使用此尺寸，例如 1024x1024；调用时传入 size 或 resolution 会优先生效。",
             "default": ""
+          },
+          "default_quality": {
+            "description": "默认画质",
+            "type": "string",
+            "hint": "留空则不传。仅标准生图与自定义端点会带上该参数，例如 auto / low / medium / high；具体支持哪些档位由上游模型决定。调用时传入 quality 会优先生效。",
+            "default": ""
+          },
+          "default_background": {
+            "description": "默认背景",
+            "type": "string",
+            "hint": "留空则不传。仅标准生图与自定义端点会带上该参数，例如 auto / transparent / opaque。调用时传入 background 会优先生效。",
+            "default": ""
+          },
+          "default_output_format": {
+            "description": "默认输出格式",
+            "type": "string",
+            "hint": "留空则不传。例如 png / jpeg / webp。调用时传入 output_format 会优先生效；GIF 请求始终按 gif 输出。",
+            "default": ""
           }
         }
       }

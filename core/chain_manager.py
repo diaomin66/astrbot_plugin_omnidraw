@@ -34,19 +34,38 @@ class ChainManager:
         override = kwargs.get("model") if isinstance(kwargs, dict) else None
         return str(override or default_model or "").strip()
 
+    # 节点级默认档位：配置字段 -> 实际请求参数
+    PROVIDER_DEFAULT_PARAMETERS = (
+        ("default_quality", "quality"),
+        ("default_background", "background"),
+        ("default_output_format", "output_format"),
+    )
+    # 只有标准生图与自定义端点的请求体会接受这些档位；透传给对话/Gemini 通道会被上游
+    # 当成未知参数拒绝（gpt-image 系对未知字段直接 400），所以按协议类型收窄。
+    PROVIDER_DEFAULT_PARAMETER_API_TYPES = (APIType.OPENAI_IMAGE, APIType.CUSTOM_ENDPOINT)
+
     def _apply_provider_defaults(self, provider_config: Any, kwargs: Any) -> dict:
         request_kwargs = dict(kwargs or {})
         if is_gif_request(request_kwargs):
             # Static default sizes can exceed the separate GIF frame/pixel budget.
             return normalize_gif_options(request_kwargs)
-        if str(request_kwargs.get("size", "") or "").strip():
-            return request_kwargs
-        if str(request_kwargs.get("resolution", "") or "").strip():
-            return request_kwargs
 
-        default_size = str(getattr(provider_config, "default_size", "") or "").strip()
-        if default_size:
-            request_kwargs["size"] = default_size
+        if not str(request_kwargs.get("size", "") or "").strip() and not str(
+            request_kwargs.get("resolution", "") or ""
+        ).strip():
+            default_size = str(getattr(provider_config, "default_size", "") or "").strip()
+            if default_size:
+                request_kwargs["size"] = default_size
+
+        api_type = str(getattr(provider_config, "api_type", "") or "").strip()
+        if api_type in self.PROVIDER_DEFAULT_PARAMETER_API_TYPES:
+            for field_name, parameter in self.PROVIDER_DEFAULT_PARAMETERS:
+                # 调用方显式传入的参数优先于节点默认值。
+                if str(request_kwargs.get(parameter, "") or "").strip():
+                    continue
+                default_value = str(getattr(provider_config, field_name, "") or "").strip()
+                if default_value:
+                    request_kwargs[parameter] = default_value
         return request_kwargs
 
     async def run_chain_with_metadata(self, chain_name: str, prompt: str, **kwargs: Any) -> ChainRunResult:
