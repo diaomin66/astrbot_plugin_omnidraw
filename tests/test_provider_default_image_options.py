@@ -179,13 +179,13 @@ class SchemaConsistencyTest(unittest.TestCase):
     def setUp(self):
         self.schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    def test_image_template_exposes_option_fields(self):
+    def test_image_template_exposes_params_field(self):
+        # 表单已把四个默认字段合并成单个 --key value 参数串，旧字段不再出现在 schema 里。
         items = self.schema["providers"]["templates"]["image_provider"]["items"]
-        for field in OPTION_FIELDS:
+        self.assertIn("default_params", items)
+        for field in ("default_size",) + OPTION_FIELDS:
             with self.subTest(field=field):
-                self.assertIn(field, items)
-                self.assertEqual(items[field]["type"], "string")
-                self.assertEqual(items[field]["default"], "")
+                self.assertNotIn(field, items)
 
     def test_dataclass_has_matching_attributes(self):
         for field in OPTION_FIELDS:
