@@ -488,6 +488,53 @@ function bindPersonaFields() {
     byId("persona_prompt").value = active.persona_base_prompt || "";
 }
 
+const defaultChibiConfig = {
+    enable_chibi: false,
+    chibi_ref_image: "",
+    chibi_keywords: "Q版,q版,chibi,二头身,三头身,四头身,迷你版,小小只,萌版,团子",
+    chibi_prompt: "Q-version chibi proportions, about two heads tall, big head and small body, rounded and cute",
+    chibi_base_prompt: ""
+};
+
+function normalizeChibiConfig(raw) {
+    const source = raw && typeof raw === "object" ? raw : {};
+    const keywords = Array.isArray(source.chibi_keywords)
+        ? source.chibi_keywords.join(",")
+        : String(source.chibi_keywords || "").trim();
+    return {
+        ...source,
+        enable_chibi: source.enable_chibi === true || source.enable_chibi === "true" || source.enable_chibi === 1,
+        chibi_ref_image: String(source.chibi_ref_image || ""),
+        chibi_keywords: keywords || defaultChibiConfig.chibi_keywords,
+        chibi_prompt: String(source.chibi_prompt || "").trim() || defaultChibiConfig.chibi_prompt,
+        chibi_base_prompt: String(source.chibi_base_prompt || "")
+    };
+}
+
+function bindChibiFields() {
+    const chibi = normalizeChibiConfig(state.persona_config.chibi_config);
+    state.persona_config.chibi_config = chibi;
+    const enable = byId("chibi_enable");
+    if (!enable) return;
+    enable.checked = Boolean(chibi.enable_chibi);
+    byId("chibi_ref_image").value = chibi.chibi_ref_image || "";
+    byId("chibi_keywords").value = chibi.chibi_keywords || "";
+    byId("chibi_prompt").value = chibi.chibi_prompt || "";
+    byId("chibi_base_prompt").value = chibi.chibi_base_prompt || "";
+}
+
+function readChibiFields() {
+    const enable = byId("chibi_enable");
+    if (!enable) return;
+    const chibi = normalizeChibiConfig(state.persona_config.chibi_config);
+    chibi.enable_chibi = enable.checked;
+    chibi.chibi_ref_image = byId("chibi_ref_image").value.trim();
+    chibi.chibi_keywords = byId("chibi_keywords").value.trim() || defaultChibiConfig.chibi_keywords;
+    chibi.chibi_prompt = byId("chibi_prompt").value.trim() || defaultChibiConfig.chibi_prompt;
+    chibi.chibi_base_prompt = byId("chibi_base_prompt").value.trim();
+    state.persona_config.chibi_config = chibi;
+}
+
 function showToast(message, type = "success") {
     window.dispatchEvent(new CustomEvent("omnidraw:toast", { detail: { message, type } }));
 }
@@ -1133,6 +1180,7 @@ function bindBasicFields() {
     byId("route_selfie").value = routePrimary("selfie") || "node_1";
     byId("route_video").value = routePrimary("video") || "video_node_1";
     bindPersonaFields();
+    bindChibiFields();
     byId("opt_enable").checked = normalizeBool(state.optimizer_config.enable_optimizer);
     byId("opt_astrbot").checked = normalizeBool(state.optimizer_config.use_astrbot_provider);
     const style = state.optimizer_config.optimizer_style;
@@ -1188,6 +1236,7 @@ function readBasicFields() {
     syncRouteFromHidden("selfie");
     syncRouteFromHidden("video");
     writeActivePersonaFieldsFromForm();
+    readChibiFields();
     state.optimizer_config.enable_optimizer = byId("opt_enable").checked;
     state.optimizer_config.use_astrbot_provider = byId("opt_astrbot").checked;
     state.optimizer_config.optimizer_style = byId("opt_style").value;

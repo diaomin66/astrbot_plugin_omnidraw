@@ -109,6 +109,15 @@ class PromptOptimizer:
                 "camera": "polished 2D illustration, clean linework, refined cel shading, high resolution, balanced composition",
                 "quality": "avoid extra fingers, duplicated limbs, inconsistent eye direction, broken perspective, messy line artifacts"
             },
+            "日系插画+真实背景": {
+                "role": "a hybrid art director who composites a 2D anime character into a real photograph",
+                "subject": "the character is drawn as a high-quality Japanese anime illustration: clean confident lineart, flat cel shading with crisp shadow shapes, expressive anime eyes with simple highlights, delicate consistent features, readable emotion, no realistic skin pores, no photographic skin texture, no 3D render look",
+                "clothing": "anime-styled outfit rendered in the same 2D cel-shaded technique, clear material logic, controlled folds, tasteful color accents, crisp edges, no photoreal fabric micro-texture on the character",
+                "environment": "the background is a genuine photograph of a real everyday place: true materials, real wear and clutter, correct object scale, natural perspective, authentic photographic depth, no painted or illustrated background, no anime scenery, no cel shading in the background",
+                "lighting": "light comes from real sources in the photographed room and falls on the character consistently, but the character keeps 2D cel-shaded shadow shapes; the background keeps photographic highlight rolloff and sensor noise; one unified color temperature so the two layers belong together",
+                "camera": "composite image: 2D anime character on top of a real camera photograph, background shot on a normal phone or DSLR lens with natural depth of field, mild sensor noise and realistic focus falloff, character edges crisp and clean, no halftone, no visible cutout border",
+                "quality": "strict style separation: the character must never receive photographic skin texture or 3D shading, and the background must never receive lineart or cel shading; add believable contact shadows and a matched color grade so the character is not pasted on; avoid mixed rendering inside one area, avoid extra fingers, duplicated limbs, broken perspective"
+            },
             "3D 潮玩盲盒": {
                 "role": "an expert 3D character modeler and product photography prompt engineer",
                 "subject": "cute collectible blind-box figure, chibi proportions, appealing face, clean sculpt, consistent toy anatomy, smooth resin or vinyl material",
@@ -134,39 +143,40 @@ class PromptOptimizer:
         else:
             style_data = STYLE_PRESETS.get(style_choice, STYLE_PRESETS["手机日常原生感"])
 
-        # [patched] 有参考图时锁定人物外观，禁止副脑另编长相
+        # [patched 2026-12-04] 有参考图时只锁定发色 / 发型 / 瞳色，衣服与其它细节放开
         _ref_rule = ""
+        _rno = 7
         if has_reference:
-            style_data = dict(style_data)
-            style_data["subject"] = (
-                "the character must match the attached reference image exactly: preserve the same hair color, "
-                "hairstyle, eye color, outfit and body proportions as the reference, "
-                "do not redesign or substitute a different-looking character"
+            _ref_rule += (
+                "\n7. REFERENCE LOOK: an attached reference image defines who this character is. "
+                "Keep her hair colour, hairstyle and eye colour exactly as shown in the reference — "
+                "do not recolour, restyle, shorten or lengthen the hair, and do not change the eye colour. "
+                "Clothing follows the request: when the request names an outfit, use exactly that outfit and "
+                "do not reuse the reference garment; only when the request says nothing about clothing may you keep the reference outfit. "
+                "Pose, lighting and background follow the request as well. "
+                "Keep the face and build recognisably the same person, not a different character. "
+                "IMPORTANT: the reference is a character sheet on a plain backdrop. Its blank background, "
+                "panel layout, detail cells and floating pose are NOT part of the character design — "
+                "never copy them into the output. Always build the full scene the request describes, "
+                "with a real environment, perspective and light."
             )
-            _ref_rule = (
-                "\n7. REFERENCE LOCK: Character reference images are attached to this request. "
-                "In subject_appearance, state that the character must match the attached reference exactly. "
-                "Do NOT invent hair color, eye color, hairstyle, outfit or body type that contradicts the reference. "
-                "If the user's action involves another person and extra reference images are attached, "
-                "that person must also match their own reference image. "
-                "Do NOT assign gender, age, hair color, hairstyle or clothing to any additional person; "
-                "refer to them only as 'the other person shown in the reference images'. "
-                "If the user's action already named a gender or look for that person, ignore it "
-                "and follow the reference image instead."
-            )
+            _rno = 8
 
         # [patched] 自拍模式：自拍镜头的物理限制，禁止全身/第三人视角
         if selfie:
             _ref_rule += (
-                "\n8. SELFIE MODE: this image is a front-facing phone selfie taken by the character herself, "
+                f"\n{_rno}. SELFIE MODE: this image is a front-facing phone selfie taken by the character herself, "
                 "camera held at arm's length. Frame at most from head to thighs — a selfie camera cannot capture "
                 "a full body from head to shoes, so never write a full-body framing. "
                 "Do NOT show the phone from behind or from a third-person angle, "
                 "and never imply that someone else is holding the camera. "
-                "Draw exactly two arms and two hands, both belonging to the character: "
-                "no hand or forearm reaching toward the lens, no arm entering from outside the frame, "
-                "no third arm, and no other person's limb anywhere in the image. "
-                "Keep both visible arms clear of her own torso, skirt and hair so nothing intersects, "
+                "HAND COUNT: the image contains exactly TWO hands and TWO arms, both belonging to the character. "
+                "One hand holds the phone and may extend toward the lens — that is allowed and expected; "
+                "the other hand must do nothing complicated: hanging at her side, resting on her lap, "
+                "or lying on a nearby surface. "
+                "Never draw a third hand, a duplicated forearm, a spare hand near the phone, "
+                "or any limb entering from outside the frame, and never add another person's hand. "
+                "Keep both arms clear of her own torso, skirt and hair so nothing intersects, "
                 "clips through, or merges into the clothing. "
                 "If the user asked for a full-body shot, keep it a normal selfie framing instead "
                 "and do not invent a photographer."
@@ -174,7 +184,7 @@ class PromptOptimizer:
         # [patched] 明确由别人/三脚架持机：允许全身，且不要画成自己举手机
         elif external_camera:
             _ref_rule += (
-                "\n8. EXTERNAL CAMERA: in this image the camera is not held by the character. "
+                f"\n{_rno}. EXTERNAL CAMERA: in this image the camera is not held by the character. "
                 "It was handed to another person or mounted on a tripod, so a full-body framing "
                 "(head to shoes) is allowed and encouraged when the user asks for it. "
                 "Compose from a third-person / observer viewpoint at normal eye level or slightly below. "
