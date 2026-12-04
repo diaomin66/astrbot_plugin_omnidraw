@@ -7,7 +7,7 @@
     <meta name="color-scheme" content="light" />
     <title>万象画卷 · 插件配置</title>
     <link rel="icon" href="./logo.png" />
-    <link rel="stylesheet" href="./assets/ui.css?v=3.4.1-scoped-ui" />
+    <link rel="stylesheet" href="./assets/ui.css?v=3.4.1-chibi-ui" />
 </head>
 <body class="bg-background text-gray-700 font-sans">
     <div class="app-shell">
@@ -325,6 +325,40 @@
                         </div>
                         <input type="file" id="hidden-file-input" accept="image/png, image/jpeg, image/webp, image/gif" multiple hidden />
                     </article>
+
+                    <article class="card wide-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>Q 版形象（chibi）</h3>
+                                <p>开启后，请求里出现触发词就改用 Q 版参考图与 Q 版比例提示词；没命中则沿用上面的默认形象。</p>
+                            </div>
+                            <label class="switch-wrapper" for="chibi_enable">
+                                <input type="checkbox" id="chibi_enable" class="ios-switch" />
+                            </label>
+                        </div>
+                        <div class="form-grid">
+                            <div class="form-group full-width">
+                                <label for="chibi_ref_image">Q 版参考图</label>
+                                <textarea id="chibi_ref_image" rows="2" class="input-modern" placeholder="图片绝对路径或 URL，多张换行分隔；留空则自动查找文件名含 chibi 或以 -q / _q 结尾的图"></textarea>
+                                <p class="field-hint">留空时会从当前人设的参考图里自动挑选。可以先用上方「形象参考图」上传，再把路径填到这里。</p>
+                            </div>
+                            <div class="form-group full-width">
+                                <label for="chibi_keywords">Q 版触发词</label>
+                                <input type="text" id="chibi_keywords" class="input-modern" placeholder="Q版,q版,chibi,二头身,三头身,迷你版" />
+                                <p class="field-hint">逗号、空格或换行分隔，命中任意一个就切到 Q 版。会同时检查用户原话和副脑改写后的画面描述。</p>
+                            </div>
+                            <div class="form-group full-width">
+                                <label for="chibi_prompt">Q 版追加提示词</label>
+                                <textarea id="chibi_prompt" rows="3" class="input-modern" placeholder="Q-version chibi proportions, about two heads tall, big head and small body, rounded and cute"></textarea>
+                                <p class="field-hint">追加在画面描述之后，用来压住比例。留空则使用内置默认文案。</p>
+                            </div>
+                            <div class="form-group full-width">
+                                <label for="chibi_base_prompt">Q 版基础人设（可选）</label>
+                                <textarea id="chibi_base_prompt" rows="3" class="input-modern" placeholder="留空则沿用上方基础人设"></textarea>
+                                <p class="field-hint">填了就整套替换基础人设，适合原人设写死了正常比例、需要单独给 Q 版比例的情况。留空则只追加提示词。</p>
+                            </div>
+                        </div>
+                    </article>
                 </div>
             </section>
 
@@ -415,6 +449,7 @@
                                 <option value="自拍专用极致真实">自拍专用极致真实</option>
                                 <option value="电影级光影大片">电影级光影大片</option>
                                 <option value="日系插画大师">日系插画大师</option>
+                                <option value="日系插画+真实背景">日系插画+真实背景</option>
                                 <option value="3D 潮玩盲盒">3D 潮玩盲盒</option>
                                 <option value="自定义模式">自定义模式</option>
                             </select>
@@ -485,7 +520,7 @@
     </div>
 
     <noscript><div class="noscript-banner">配置页需要启用 JavaScript 才能运行。</div></noscript>
-    <script defer src="./assets/ui.js?v=3.4.1-scoped-ui"></script>
-    <script type="module" src="./app.js?v=3.4.1-scoped-ui"></script>
+    <script defer src="./assets/ui.js?v=3.4.1-chibi-ui"></script>
+    <script type="module" src="./app.js?v=3.4.1-chibi-ui"></script>
 </body>
 </html>

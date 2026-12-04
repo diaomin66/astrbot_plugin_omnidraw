@@ -10,10 +10,24 @@ class PersonaManager:
     def __init__(self, config: PluginConfig):
         self.config = config
 
-    def build_persona_prompt(self, user_input_action: str) -> Tuple[str, Dict[str, Any]]:
+    def build_persona_prompt(self, user_input_action: str, chibi: bool = False) -> Tuple[str, Dict[str, Any]]:
         action_prompt_part = user_input_action.strip() or "looking at camera and smiling"
         persona_base_part = self.config.persona_base_prompt.strip()
+        if chibi:
+            # 配了 Q版基础人设就整套替换，避免默认人设里的「正常比例」与 Q版打架
+            _chibi_base = str(getattr(self.config, "chibi_base_prompt", "") or "").strip()
+            if _chibi_base:
+                persona_base_part = _chibi_base
         
+        if chibi:
+            _chibi_extra = str(getattr(self.config, "chibi_prompt", "") or "").strip()
+            action_prompt_part = (
+                action_prompt_part
+                + (f", {_chibi_extra}" if _chibi_extra else "")
+                + ", full illustrated scene with a real environment, camera perspective and light; "
+                "no plain or white backdrop, no transparent background, no character sheet, no sticker sheet, "
+                "the character is placed inside the scene, not floating on a blank canvas"
+            )
         if persona_base_part:
             final_prompt = f"{persona_base_part}, {action_prompt_part}"
         else:
@@ -21,6 +35,17 @@ class PersonaManager:
         
         extra_kwargs = {}
         target_img = self.config.persona_ref_image
+        if chibi:
+            import re as _re
+            _imgs = list(getattr(self.config, "persona_ref_images", []) or [])
+            _q_imgs = [
+                _i
+                for _i in _imgs
+                if "chibi" in os.path.splitext(os.path.basename(str(_i)))[0].lower()
+                or _re.search(r"(^|[-_.])q\d*$", os.path.splitext(os.path.basename(str(_i)))[0].lower())
+            ]
+            if _q_imgs:
+                target_img = _q_imgs[0]
         
         if target_img:
             if target_img.startswith("http"):

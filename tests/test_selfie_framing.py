@@ -50,8 +50,8 @@ class SelfieFramingTest(unittest.TestCase):
 
     def test_selfie_mode_forbids_extra_limbs(self):
         for phrase in (
-            "Draw exactly two arms and two hands",
-            "no third arm",
+            "exactly TWO hands and TWO arms",
+            "Never draw a third hand",
             "clips through, or merges into the clothing",
             "never imply that someone else is holding the camera",
         ):

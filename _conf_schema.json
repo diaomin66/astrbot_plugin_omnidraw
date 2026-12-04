@@ -362,6 +362,42 @@
         "hint": "这里用于 AstrBot 原生配置页上传图片。上传并保存后，插件会把文件同步到 active_persona_id 对应的人设参考图组；多个人设的参考图也可在上方人设列表中填写 paths/URL，或到 Pages / 插件配置中管理。",
         "default": [],
         "file_types": ["png", "jpg", "jpeg", "webp", "gif"]
+      },
+      "chibi_config": {
+        "description": "Q版形象（chibi）",
+        "type": "object",
+        "hint": "开启后，请求里出现触发词就自动改用 Q版参考图与 Q版比例提示词；没出现就沿用默认形象。适合同时放了一套正常比例和一套 Q版设定图的用户。",
+        "items": {
+          "enable_chibi": {
+            "description": "启用 Q版形象分流",
+            "type": "bool",
+            "default": false
+          },
+          "chibi_ref_image": {
+            "description": "Q版参考图",
+            "type": "string",
+            "hint": "图片绝对路径或 URL，多张用换行分隔。留空则自动从人设参考图里找文件名含 chibi 或以 -q / _q 结尾的那张。",
+            "default": ""
+          },
+          "chibi_keywords": {
+            "description": "Q版触发词",
+            "type": "string",
+            "hint": "逗号、空格或换行分隔，命中任意一个就切到 Q版。会同时检查画师的画面描述和用户原话。",
+            "default": "Q版,q版,chibi,二头身,三头身,四头身,迷你版,小小只,萌版,团子"
+          },
+          "chibi_prompt": {
+            "description": "Q版追加提示词",
+            "type": "string",
+            "hint": "切到 Q版时追加在画面描述之后，用来压比例和画风。",
+            "default": "Q-version chibi proportions, about two heads tall, big head and small body, rounded and cute"
+          },
+          "chibi_base_prompt": {
+            "description": "Q版基础人设（可选）",
+            "type": "string",
+            "hint": "填了就整套替换人设基础提示词，适合默认人设里写死了「不是Q版」这类互相冲突的描述；留空则只在原人设后追加。",
+            "default": ""
+          }
+        }
       }
     }
   },
@@ -389,10 +425,11 @@
           "自拍专用极致真实",
           "电影级光影大片",
           "日系插画大师",
+          "日系插画+真实背景",
           "3D 潮玩盲盒",
           "自定义模式"
         ],
-        "hint": "自拍建议使用“自拍专用极致真实”。选择自定义模式时请填写下方自定义风格提示词。",
+        "hint": "自拍建议使用“自拍专用极致真实”；要“人物二次元、背景实拍”的混合效果选“日系插画+真实背景”。选择自定义模式时请填写下方自定义风格提示词。",
         "default": "手机日常原生感"
       },
       "chain_optimizer": {

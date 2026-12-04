@@ -697,7 +697,7 @@ class PluginImageReturnTest(unittest.IsolatedAsyncioTestCase):
             optimize=lambda prompt, count, session=None, **kwargs: self._optimize(prompt, count)
         )
         plugin.persona_manager = types.SimpleNamespace(
-            build_persona_prompt=lambda action: (f"persona base, {action}", {"persona_ref": "persona-default.png"})
+            build_persona_prompt=lambda action, **kwargs: (f"persona base, {action}", {"persona_ref": "persona-default.png"})
         )
         plugin._refresh_from_native_config_if_changed = lambda: None
         plugin._process_and_save_images = self._process_refs
@@ -773,7 +773,7 @@ class PluginImageReturnTest(unittest.IsolatedAsyncioTestCase):
         plugin = self._plugin()
         plugin.plugin_config.persona_ref_images = ["persona-ref.png"]
         plugin.plugin_config.chains = {"selfie": ["selfie_node_1"]}
-        plugin.persona_manager.build_persona_prompt = lambda action: (
+        plugin.persona_manager.build_persona_prompt = lambda action, **kwargs: (
             f"persona base, {action}", {"persona_ref": "safe:persona-ref.png"}
         )
         calls = []
@@ -1306,7 +1306,7 @@ class CommandPendingSendTest(unittest.IsolatedAsyncioTestCase):
             optimize=lambda prompt, count, session=None: self._optimize(prompt, count)
         )
         plugin.persona_manager = types.SimpleNamespace(
-            build_persona_prompt=lambda action: (f"persona base, {action}", {"persona_ref": "persona-default.png"})
+            build_persona_prompt=lambda action, **kwargs: (f"persona base, {action}", {"persona_ref": "persona-default.png"})
         )
         plugin.video_manager = types.SimpleNamespace(background_task_runner=self._video_runner)
         plugin._permission_denied_message = lambda event: ""
@@ -2710,7 +2710,7 @@ class ReliabilityBoundaryRegressionTest(unittest.IsolatedAsyncioTestCase):
             optimize=lambda prompt, count, session=None: self._return_prompts(prompt)
         )
         plugin.persona_manager = types.SimpleNamespace(
-            build_persona_prompt=lambda prompt: (prompt, {})
+            build_persona_prompt=lambda prompt, **kwargs: (prompt, {})
         )
 
         async def cancel_reference_processing(*args, **kwargs):
