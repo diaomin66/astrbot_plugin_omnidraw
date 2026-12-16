@@ -2,16 +2,19 @@
 import asyncio
 import aiohttp
 import base64
+import hashlib
 import json
 import ipaddress
+import math
 import mimetypes
 import os
 import re
 import socket
 import threading
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Iterable, Optional, List, Tuple
-from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urljoin, urlparse, urlunparse
 from astrbot.api import logger
 from ..constants import MAX_IMAGE_BYTES
 from ..models import ProviderConfig
@@ -20,10 +23,35 @@ from ..core.image_options import is_gif_request, normalize_gif_options, provider
 _KEY_ROTATION_LOCK = threading.Lock()
 _KEY_ROTATION_INDEX: Dict[str, int] = {}
 
+_UPLOAD_URL_CACHE_LOCK = threading.Lock()
+_UPLOAD_URL_CACHE: Dict[Tuple[str, str, str], Tuple[float, str]] = {}
+_UPLOAD_URL_CACHE_TTL_SECONDS = 1800.0
+_UPLOAD_URL_CACHE_MAX_ENTRIES = 128
+
 MAX_REFERENCE_IMAGES = 14
 MAX_REFERENCE_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_REFERENCE_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_PROVIDER_RESPONSE_BYTES = 64 * 1024 * 1024
+
+ASYNC_TASK_PENDING_STATUSES = frozenset(
+    {"pending", "queued", "submitted", "processing", "running", "in_progress"}
+)
+ASYNC_TASK_SUCCESS_STATUSES = frozenset({"completed", "succeeded", "success"})
+ASYNC_TASK_FAILURE_STATUSES = frozenset(
+    {"failed", "fail", "failure", "error", "cancelled", "canceled"}
+)
+ASYNC_TASK_ENVELOPE_STATUSES = frozenset({"ok", "true", "false"})
+
+
+class AsyncTaskAcceptedError(RuntimeError):
+    """Raised when an upstream async image task was already accepted (task_id issued)
+    but polling timed out or failed transiently. ChainManager must NOT failover to another
+    provider to avoid duplicate submissions and duplicate billing."""
+
+    def __init__(self, message: str, *, task_id: str = "", provider_id: str = ""):
+        super().__init__(message)
+        self.task_id = str(task_id or "")
+        self.provider_id = str(provider_id or "")
 
 RESERVED_PROVIDER_PARAMETER_KEYS = frozenset(
     {
@@ -183,6 +211,114 @@ def build_video_generations_endpoint(base_url: str) -> str:
     if _has_endpoint_path(base_url, ["/videos/generations"]):
         return base_url
     return _append_url_path(base_url, "videos/generations")
+
+
+def build_image_uploads_endpoint(base_url: str) -> str:
+    api_root = strip_known_endpoint_path(base_url)
+    if not api_root:
+        return ""
+    if _has_endpoint_path(api_root, ["/uploads/images"]):
+        return api_root
+    return _append_url_path(api_root, "uploads/images")
+
+
+def mime_type_to_extension(mime_type: str) -> str:
+    normalized = str(mime_type or "").split(";", 1)[0].strip().lower()
+    return {
+        "image/png": ".png",
+        "image/x-png": ".png",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/pjpeg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+        "image/bmp": ".bmp",
+        "image/x-ms-bmp": ".bmp",
+        "image/tiff": ".tiff",
+        "image/x-tiff": ".tiff",
+        "image/avif": ".avif",
+    }.get(normalized, ".png")
+
+
+def extract_async_task_status(payload: Any) -> str:
+    """Extract normalized lowercase task status from common async task payloads.
+
+    Prefers status nested inside ``data`` (dict or first list item) over top-level,
+    and ignores HTTP envelope values such as ``ok`` / ``true`` / ``false``.
+    """
+    if not isinstance(payload, dict):
+        if isinstance(payload, (list, tuple)) and payload:
+            return extract_async_task_status(payload[0])
+        return ""
+
+    sources: List[Dict[str, Any]] = []
+    data_field = payload.get("data")
+    if isinstance(data_field, dict):
+        sources.append(data_field)
+    elif isinstance(data_field, list) and data_field and isinstance(data_field[0], dict):
+        sources.append(data_field[0])
+    sources.append(payload)
+
+    for source in sources:
+        for key in ("status", "task_status", "state"):
+            value = source.get(key)
+            if isinstance(value, bool) or not isinstance(value, str):
+                continue
+            normalized = value.strip().lower()
+            if not normalized or normalized in ASYNC_TASK_ENVELOPE_STATUSES:
+                continue
+            return normalized
+    return ""
+
+
+def extract_async_task_id(payload: Any) -> str:
+    """Extract async task id from common submit responses without misreading unrelated ids."""
+    if isinstance(payload, dict):
+        task_id = payload.get("task_id")
+        if isinstance(task_id, (str, int)) and not isinstance(task_id, bool) and str(task_id).strip():
+            return str(task_id).strip()
+
+        raw_id = payload.get("id")
+        if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool):
+            id_text = str(raw_id).strip()
+            if id_text:
+                status = extract_async_task_status(payload)
+                if status in ASYNC_TASK_PENDING_STATUSES or id_text.lower().startswith("tsk_"):
+                    return id_text
+
+        for key in ("data", "result", "task"):
+            if key in payload:
+                nested = extract_async_task_id(payload.get(key))
+                if nested:
+                    return nested
+        return ""
+
+    if isinstance(payload, (list, tuple)):
+        for item in payload:
+            nested = extract_async_task_id(item)
+            if nested:
+                return nested
+    return ""
+
+
+def extract_uploaded_image_url(payload: Any, base_url: str) -> str:
+    """Extract the public URL returned by POST /v1/uploads/images."""
+    if isinstance(payload, dict):
+        data_field = payload.get("data")
+        if isinstance(data_field, dict):
+            for key in ("url", "image_url", "file_url", "uri"):
+                value = data_field.get(key)
+                if isinstance(value, str) and value.strip():
+                    return resolve_response_url(value.strip(), base_url)
+        elif isinstance(data_field, list) and data_field:
+            nested = extract_uploaded_image_url(data_field[0], base_url)
+            if nested:
+                return nested
+        for key in ("url", "image_url", "file_url", "uri"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return resolve_response_url(value.strip(), base_url)
+    return ""
 
 
 def next_api_key(provider_id: str, api_keys: List[str], scope: str = "") -> str:
@@ -820,10 +956,362 @@ def validate_gif_result(image_ref: str) -> str:
 
 
 class BaseProvider(ABC):
+    ASYNC_POLL_INTERVAL_SECONDS = 2.0
+    ASYNC_SUBMIT_TIMEOUT_SECONDS = 30.0
+    ASYNC_POLL_REQUEST_TIMEOUT_SECONDS = 15.0
+    ASYNC_POLL_MAX_CONSECUTIVE_ERRORS = 5
+    UPLOAD_REQUEST_TIMEOUT_SECONDS = 30.0
+
     def __init__(self, config: ProviderConfig, session: aiohttp.ClientSession):
         self.config = config
         self.session = session
         self._api_keys = [str(key).strip() for key in self.config.api_keys if str(key).strip()]
+
+    def effective_max_reference_images(self, default_max: int = MAX_REFERENCE_IMAGES) -> int:
+        configured = int(getattr(self.config, "max_reference_images", 0) or 0)
+        if configured > 0:
+            return min(configured, MAX_REFERENCE_IMAGES)
+        return max(1, min(int(default_max), MAX_REFERENCE_IMAGES))
+
+    def _effective_async_poll_timeout(self) -> float:
+        configured = float(getattr(self.config, "async_poll_timeout", 0.0) or 0.0)
+        base_timeout = float(getattr(self.config, "timeout", 60.0) or 60.0)
+        total = configured if configured > 0 else base_timeout
+        if not math.isfinite(total) or total <= 0:
+            return 60.0
+        return total
+
+    def _effective_submit_timeout(self) -> float:
+        base_timeout = float(getattr(self.config, "timeout", 60.0) or 60.0)
+        if getattr(self.config, "async_image_task", False):
+            return max(1.0, min(self.ASYNC_SUBMIT_TIMEOUT_SECONDS, base_timeout))
+        return max(1.0, base_timeout)
+
+    @staticmethod
+    def _is_public_http_url(source: str) -> bool:
+        parsed = urlparse(str(source or "").strip())
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return False
+        try:
+            _validate_remote_reference_url(source)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _get_cached_upload_url(cls, endpoint: str, api_key: str, image_bytes: bytes) -> str:
+        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+        content_hash = hashlib.sha256(image_bytes).hexdigest()
+        cache_key = (endpoint, key_hash, content_hash)
+        now = time.monotonic()
+        with _UPLOAD_URL_CACHE_LOCK:
+            entry = _UPLOAD_URL_CACHE.get(cache_key)
+            if not entry:
+                return ""
+            expires_at, url = entry
+            if now >= expires_at:
+                _UPLOAD_URL_CACHE.pop(cache_key, None)
+                return ""
+            return url
+
+    @classmethod
+    def _set_cached_upload_url(cls, endpoint: str, api_key: str, image_bytes: bytes, url: str) -> None:
+        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+        content_hash = hashlib.sha256(image_bytes).hexdigest()
+        cache_key = (endpoint, key_hash, content_hash)
+        now = time.monotonic()
+        with _UPLOAD_URL_CACHE_LOCK:
+            expired = [k for k, (exp, _) in _UPLOAD_URL_CACHE.items() if now >= exp]
+            for k in expired:
+                _UPLOAD_URL_CACHE.pop(k, None)
+            while len(_UPLOAD_URL_CACHE) >= _UPLOAD_URL_CACHE_MAX_ENTRIES:
+                oldest_key = next(iter(_UPLOAD_URL_CACHE))
+                _UPLOAD_URL_CACHE.pop(oldest_key, None)
+            _UPLOAD_URL_CACHE[cache_key] = (now + _UPLOAD_URL_CACHE_TTL_SECONDS, url)
+
+    async def upload_reference_image(
+        self,
+        image_bytes: bytes,
+        mime_type: str,
+        *,
+        api_key: str,
+        index: int = 1,
+    ) -> str:
+        upload_url = build_image_uploads_endpoint(self.config.base_url)
+        if not upload_url:
+            raise ValueError("无法构造参考图上传地址 /uploads/images。")
+
+        cached_url = self._get_cached_upload_url(upload_url, api_key, image_bytes)
+        if cached_url:
+            logger.info(f"[{self.config.id}] 命中参考图上传缓存（第 {index} 张）")
+            return cached_url
+
+        ext = mime_type_to_extension(mime_type)
+        form = aiohttp.FormData()
+        form.add_field(
+            "file",
+            image_bytes,
+            filename=f"reference_{index}{ext}",
+            content_type=mime_type,
+        )
+        headers = {"Authorization": "Bearer " + api_key}
+        upload_timeout = aiohttp.ClientTimeout(
+            total=max(1.0, min(self.UPLOAD_REQUEST_TIMEOUT_SECONDS, float(self.config.timeout or 60.0)))
+        )
+        logger.info(
+            f"📤 [{self.config.id}] 正在上传第 {index} 张参考图至 {summarize_url_for_log(upload_url)}"
+        )
+        async with self.session.post(upload_url, data=form, headers=headers, timeout=upload_timeout) as response:
+            text = await read_response_text_limited(response)
+            if response.status >= 400:
+                logger.error(
+                    f"💥 [{self.config.id}] 参考图上传失败: "
+                    + summarize_response_text_for_log(text, max_string_length=500)
+                )
+                raise RuntimeError(f"参考图上传失败 HTTP {response.status}: {extract_error_message(text)}")
+            try:
+                payload = json.loads(text)
+            except Exception as exc:
+                raise RuntimeError(
+                    "参考图上传接口未返回合法 JSON: " + summarize_response_text_for_log(text)
+                ) from exc
+
+        public_url = extract_uploaded_image_url(payload, self.config.base_url)
+        if not public_url:
+            raise RuntimeError(
+                "参考图上传成功但未返回 URL: " + summarize_payload_json_for_log(payload, max_string_length=300)
+            )
+        self._set_cached_upload_url(upload_url, api_key, image_bytes, public_url)
+        return public_url
+
+    async def prepare_reference_image_urls(
+        self,
+        ref_images: List[str],
+        *,
+        api_key: str,
+        default_max_images: int = MAX_REFERENCE_IMAGES,
+    ) -> List[str]:
+        max_images = self.effective_max_reference_images(default_max_images)
+        if len(ref_images) > max_images:
+            raise ValueError(f"单次请求最多支持 {max_images} 张参考图（当前传入 {len(ref_images)} 张）。")
+
+        urls: List[str] = []
+        total_uploaded_bytes = 0
+        for index, ref in enumerate(ref_images, start=1):
+            source = str(ref or "").strip()
+            if not source:
+                continue
+            parsed = urlparse(source)
+            if parsed.scheme.lower() in {"http", "https"} and await asyncio.to_thread(
+                self._is_public_http_url, source
+            ):
+                logger.info(f"[{self.config.id}] 第 {index} 张参考图为公网 URL，直接透传")
+                urls.append(source)
+                continue
+
+            try:
+                image_bytes, mime_type = await self.read_reference_image(source)
+            except Exception as exc:
+                raise RuntimeError(f"读取第 {index} 张参考图数据失败: {exc}") from exc
+            total_uploaded_bytes += len(image_bytes)
+            if total_uploaded_bytes > MAX_REFERENCE_TOTAL_BYTES:
+                raise RuntimeError(f"参考图总大小超过 {MAX_REFERENCE_TOTAL_BYTES} 字节上限")
+            uploaded_url = await self.upload_reference_image(
+                image_bytes,
+                mime_type,
+                api_key=api_key,
+                index=index,
+            )
+            urls.append(uploaded_url)
+        return urls
+
+    def should_poll_async_task(self, payload: Any, *, allow_implicit: bool = False) -> Tuple[bool, str]:
+        task_id = extract_async_task_id(payload)
+        if not task_id:
+            return False, ""
+        status = extract_async_task_status(payload)
+        if status in ASYNC_TASK_FAILURE_STATUSES:
+            return False, task_id
+        if status in ASYNC_TASK_PENDING_STATUSES:
+            return True, task_id
+        if getattr(self.config, "async_image_task", False) or allow_implicit:
+            return True, task_id
+        return False, ""
+
+    @staticmethod
+    def _build_async_poll_urls(submit_endpoint: str, task_id: str) -> List[str]:
+        encoded_id = quote(str(task_id).strip(), safe="")
+        primary = submit_endpoint.rstrip("/") + "/" + encoded_id
+        parsed = urlparse(submit_endpoint)
+        fallback = f"{parsed.scheme}://{parsed.netloc}/api/tasks/{encoded_id}" if parsed.scheme and parsed.netloc else ""
+        if fallback and fallback != primary:
+            return [primary, fallback]
+        return [primary]
+
+    @staticmethod
+    def _extract_async_result_image(
+        payload: Any, endpoint: str, *, max_inline_bytes: Optional[int] = None
+    ) -> str:
+        if isinstance(payload, dict):
+            # Prefer explicit result/output containers first so echoed request image_urls are never mistaken for output.
+            for key in ("result", "output", "outputs", "artifacts", "generations"):
+                if key in payload:
+                    found = extract_image_url_from_response(
+                        payload.get(key), endpoint, max_inline_bytes=max_inline_bytes
+                    )
+                    if found:
+                        return found
+            data_field = payload.get("data")
+            if isinstance(data_field, dict):
+                for key in ("result", "output", "outputs", "data", "url", "image_url", "b64_json"):
+                    if key in data_field:
+                        found = extract_image_url_from_response(
+                            data_field.get(key), endpoint, max_inline_bytes=max_inline_bytes
+                        )
+                        if found:
+                            return found
+            # Strip echoed reference image fields before fallback full walk.
+            sanitized = {
+                k: v
+                for k, v in payload.items()
+                if str(k).lower() not in {"image_urls", "reference_images", "input_images", "input"}
+            }
+            return extract_image_url_from_response(
+                sanitized, endpoint, max_inline_bytes=max_inline_bytes
+            )
+        return extract_image_url_from_response(payload, endpoint, max_inline_bytes=max_inline_bytes)
+
+    async def poll_async_image_task(
+        self,
+        submit_endpoint: str,
+        task_id: str,
+        headers: Dict[str, str],
+        *,
+        gif_requested: bool = False,
+    ) -> str:
+        poll_urls = self._build_async_poll_urls(submit_endpoint, task_id)
+        active_url = poll_urls[0]
+        fallback_tried = False
+        poll_headers = {k: v for k, v in headers.items() if str(k).lower() != "content-type"}
+
+        total_timeout = self._effective_async_poll_timeout()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + total_timeout
+        poll_interval = max(0.0, float(self.ASYNC_POLL_INTERVAL_SECONDS))
+        attempt = 0
+        consecutive_errors = 0
+
+        logger.info(
+            f"⏳ [{self.config.id}] 异步生图任务已受理 task_id={task_id}，开始轮询 "
+            f"{summarize_url_for_log(active_url)}（总预算 {total_timeout:.0f}s）"
+        )
+
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            if attempt:
+                await asyncio.sleep(min(poll_interval, remaining))
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+            attempt += 1
+            request_timeout = aiohttp.ClientTimeout(
+                total=max(1.0, min(self.ASYNC_POLL_REQUEST_TIMEOUT_SECONDS, remaining))
+            )
+            try:
+                async with self.session.get(
+                    active_url, headers=poll_headers, timeout=request_timeout
+                ) as response:
+                    status_code = response.status
+                    text = await read_response_text_limited(response)
+
+                if status_code == 404 and not fallback_tried and len(poll_urls) > 1:
+                    fallback_tried = True
+                    active_url = poll_urls[1]
+                    logger.info(
+                        f"🔄 [{self.config.id}] 轮询路径返回 404，回退至备用查询路径: "
+                        f"{summarize_url_for_log(active_url)}"
+                    )
+                    attempt -= 1
+                    continue
+
+                if status_code == 429 or status_code >= 500:
+                    consecutive_errors += 1
+                    logger.warning(
+                        f"⚠️ [{self.config.id}] 轮询任务 {task_id} 返回 HTTP {status_code} "
+                        f"(连续异常 {consecutive_errors}/{self.ASYNC_POLL_MAX_CONSECUTIVE_ERRORS})，仅重试查询不重新提交"
+                    )
+                    if consecutive_errors >= self.ASYNC_POLL_MAX_CONSECUTIVE_ERRORS:
+                        raise AsyncTaskAcceptedError(
+                            f"异步图片任务 {task_id} 轮询连续返回 HTTP {status_code}，任务已受理未自动切换节点。",
+                            task_id=task_id,
+                            provider_id=self.config.id,
+                        )
+                    continue
+
+                if status_code >= 400:
+                    raise RuntimeError(
+                        f"异步图片任务 {task_id} 查询失败 HTTP {status_code}: {extract_error_message(text)}"
+                    )
+
+                try:
+                    payload = json.loads(text)
+                except Exception:
+                    payload = text
+
+                consecutive_errors = 0
+                task_status = extract_async_task_status(payload)
+                logger.info(
+                    f"⏳ [{self.config.id}] 轮询图片任务 {task_id}，状态: {task_status or 'unknown'} (第 {attempt} 次)"
+                )
+
+                if task_status in ASYNC_TASK_FAILURE_STATUSES:
+                    raise RuntimeError(
+                        f"异步图片任务 {task_id} 执行失败: {extract_error_message(payload)}"
+                    )
+
+                if task_status in ASYNC_TASK_PENDING_STATUSES:
+                    continue
+
+                image_url = self._extract_async_result_image(
+                    payload,
+                    submit_endpoint,
+                    max_inline_bytes=MAX_IMAGE_BYTES if gif_requested else None,
+                )
+                if image_url:
+                    return validate_gif_result(image_url) if gif_requested else image_url
+
+                if task_status in ASYNC_TASK_SUCCESS_STATUSES:
+                    raise RuntimeError(
+                        f"异步图片任务 {task_id} 已完成但未找到图片数据: "
+                        + summarize_payload_json_for_log(payload, max_string_length=500)
+                    )
+                # Unknown/empty status without image yet: keep polling until deadline.
+            except asyncio.CancelledError:
+                raise
+            except AsyncTaskAcceptedError:
+                raise
+            except (RuntimeError, ValueError):
+                raise
+            except Exception as exc:
+                consecutive_errors += 1
+                logger.warning(
+                    f"⚠️ [{self.config.id}] 轮询任务 {task_id} 网络异常 "
+                    f"({consecutive_errors}/{self.ASYNC_POLL_MAX_CONSECUTIVE_ERRORS}): {exc}"
+                )
+                if consecutive_errors >= self.ASYNC_POLL_MAX_CONSECUTIVE_ERRORS:
+                    raise AsyncTaskAcceptedError(
+                        f"异步图片任务 {task_id} 轮询连续异常（{exc}），任务已受理未自动切换节点。",
+                        task_id=task_id,
+                        provider_id=self.config.id,
+                    ) from exc
+
+        raise AsyncTaskAcceptedError(
+            f"异步图片任务 {task_id} 在 {total_timeout:.0f} 秒内未完成（任务已受理，未自动切换备用节点）。",
+            task_id=task_id,
+            provider_id=self.config.id,
+        )
 
     def get_current_key(self) -> str:
         scope = f"image:{self.config.api_type}:{normalize_base_url(self.config.base_url)}"

@@ -207,7 +207,7 @@
           "timeout": {
             "description": "请求超时（秒）",
             "type": "float",
-            "hint": "图片建议 120-300；较慢接口可调高。",
+            "hint": "单次同步请求超时时间；开启异步轮询时也会作为提交阶段上限（图片建议 120-300）。",
             "default": 60
           },
           "default_params": {
@@ -215,6 +215,42 @@
             "type": "text",
             "hint": "该节点每次调用默认带上的参数，语法与指令附加参数一致，例如：--size 3840x2160, --quality max, --background transparent, --output_format png。逗号、分号或换行分隔，新增参数直接写在这里即可。生成时手动传入的同名参数优先；GIF 请求不叠加静态尺寸；仅标准生图与自定义端点会带上除 size 外的参数。",
             "default": ""
+          },
+          "advanced_options": {
+            "description": "异步任务与参考图高级选项",
+            "type": "object",
+            "hint": "大部分标准接口保持默认即可；仅异步生图接口或需先上传参考图换 URL 的中转接口按需展开配置。",
+            "items": {
+              "async_image_task": {
+                "description": "启用异步图片任务轮询",
+                "type": "bool",
+                "hint": "开启后，提交生图若返回 task_id / id 与 pending、queued、in_progress 等状态，将自动轮询直至任务完成；任务一旦受理，轮询超时也不会切换备用节点，避免重复提交。",
+                "default": false
+              },
+              "async_poll_timeout": {
+                "description": "异步轮询总超时（秒）",
+                "type": "float",
+                "hint": "仅异步轮询模式生效；0 表示沿用上方请求超时 timeout。建议异步节点设为 120-300。",
+                "default": 0
+              },
+              "reference_image_mode": {
+                "description": "参考图传输方式",
+                "type": "string",
+                "hint": "auto 为默认兼容模式；url_upload 会将本地或 Base64 参考图先上传至 /uploads/images 获取公开 URL，再通过 JSON image_urls 数组传参（适用于不接受 Base64 或 multipart 表单的中转接口，注意本地图会生成公开可访问链接，已有公网 URL 直接透传）；multipart 强制走表单上传。",
+                "options": [
+                  "auto",
+                  "url_upload",
+                  "multipart"
+                ],
+                "default": "auto"
+              },
+              "max_reference_images": {
+                "description": "最大参考图数量",
+                "type": "int",
+                "hint": "0 表示沿用通道默认上限；可按模型能力设为 1/3/5/10 等（如 Flux Kontext 为 1，Qwen Image 为 3，GPT-4o 为 5，Seedream 为 10）。",
+                "default": 0
+              }
+            }
           }
         }
       }

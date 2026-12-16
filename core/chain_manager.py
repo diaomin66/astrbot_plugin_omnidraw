@@ -9,6 +9,7 @@ from astrbot.api import logger
 from ..constants import APIType
 from ..models import PluginConfig
 from ..providers import create_provider
+from ..providers.base import AsyncTaskAcceptedError
 from .image_options import is_gif_request, normalize_gif_options, provider_supports_gif
 from .default_params import parse_default_params
 
@@ -180,6 +181,13 @@ class ChainManager:
                     elapsed_seconds=time.perf_counter() - start_time,
                     output_format="gif" if gif_requested else "",
                 )
+
+            except AsyncTaskAcceptedError as e:
+                logger.error(
+                    f"❌ [Chain] 节点 [{provider_id}] 异步任务已受理 (task_id={e.task_id}) 但未完成，"
+                    f"为避免重复提交与计费，不切换备用节点: {e}"
+                )
+                raise
 
             except Exception as e:
                 # 增强日志捕获

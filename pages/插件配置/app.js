@@ -49,7 +49,7 @@ const mockConfig = {
     router_config: { chain_text2img: "node_1", chain_selfie: "node_1", chain_video: "video_node_1" },
     presets: ["写真:daily smartphone portrait --size 1024x1024"],
     providers: [
-        { id: "node_1", api_type: "openai_image", base_url: "https://api.example.com/v1", model: "gpt-image-2.6-flare", available_models: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"], timeout: 120, default_params: "", api_keys: "" }
+        { id: "node_1", api_type: "openai_image", base_url: "https://api.example.com/v1", model: "gpt-image-2.6-flare", available_models: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"], timeout: 120, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0, api_keys: "" }
     ],
     video_providers: [
         { id: "video_node_1", api_type: "async_task", base_url: "https://api.example.com/v1", model: "veo", available_models: ["veo"], timeout: 300, default_size: "", default_params: "", api_keys: "" }
@@ -125,6 +125,7 @@ let cacheRequest = null;
 let usageLoaded = false;
 let cacheLoaded = false;
 let activeTabId = "tab-basic";
+const expandedAdvancedProviders = new Set();
 const openedTabs = new Set([activeTabId]);
 const deferredPanels = new Map();
 const renderedMarkup = new WeakMap();
@@ -1107,6 +1108,38 @@ function renderProviderCard(p, i, isVideo) {
         </span>
     `).join("") || '<span class="empty-hint">暂无模型</span>';
 
+    const supportsAsyncAndRefMode = !isVideo && (p.api_type === "openai_image" || p.api_type === "custom_endpoint");
+    const asyncEnabled = Boolean(p.async_image_task);
+    const refMode = ["auto", "url_upload", "multipart"].includes(String(p.reference_image_mode || "").toLowerCase())
+        ? String(p.reference_image_mode).toLowerCase()
+        : "auto";
+    const maxRefs = Math.min(14, Math.max(0, parseInt(p.max_reference_images ?? 0, 10) || 0));
+    const asyncPollTimeout = Math.min(3600, Math.max(0, parseFloat(p.async_poll_timeout ?? 0) || 0));
+    const advSummaryParts = [];
+    if (asyncEnabled) advSummaryParts.push(asyncPollTimeout > 0 ? `异步轮询 ${asyncPollTimeout}s` : "异步轮询");
+    if (refMode === "url_upload") advSummaryParts.push("先上传 URL");
+    if (refMode === "multipart") advSummaryParts.push("强制 Multipart");
+    if (maxRefs > 0) advSummaryParts.push(`最多 ${maxRefs} 张`);
+    const advHasCustom = advSummaryParts.length > 0;
+    const advSummaryText = advHasCustom ? advSummaryParts.join(" · ") : "默认";
+    const advIsOpen = expandedAdvancedProviders.has(i);
+
+    const asyncChips = [
+        ["false", "同步（默认）"],
+        ["true", "异步轮询"]
+    ].map(([value, label]) => {
+        const active = String(asyncEnabled) === value;
+        return `<button type="button" class="api-chip ${active ? "active" : ""}" data-sync="prov-async" data-index="${i}" data-val="${value}" aria-pressed="${active}">${label}</button>`;
+    }).join("");
+    const refModeChips = [
+        ["auto", "自动"],
+        ["url_upload", "先上传 URL"],
+        ["multipart", "Multipart"]
+    ].map(([value, label]) => {
+        const active = refMode === value;
+        return `<button type="button" class="api-chip ${active ? "active" : ""}" data-sync="prov-ref-mode" data-index="${i}" data-val="${value}" aria-pressed="${active}">${label}</button>`;
+    }).join("");
+
     return `
         <div class="node-card">
             <div class="node-card-header">
@@ -1122,6 +1155,11 @@ function renderProviderCard(p, i, isVideo) {
                     <label for="${prefix}-url-${i}">接口地址</label>
                     <input id="${prefix}-url-${i}" type="text" class="input-glass" value="${escapeHtml(p.base_url)}" placeholder="${!isVideo && p.api_type === "gemini_official" ? GEMINI_OFFICIAL_BASE_URL : ""}" data-sync="${prefix}-url" data-index="${i}">
                     ${!isVideo && p.api_type === "gemini_official" ? '<p class="field-hint">Gemini 原生协议，可填写中转地址；仅留空时使用 Google 默认地址。与 OpenAI Chat 协议不同。</p>' : ""}
+                </div>
+                <div class="form-group full-width">
+                    <label for="${prefix}-keys-${i}">API Keys</label>
+                    <textarea id="${prefix}-keys-${i}" class="input-glass" rows="3" spellcheck="false" autocomplete="off" data-sync="${prefix}-keys" data-index="${i}">${escapeHtml(p.api_keys)}</textarea>
+                    <p class="field-hint">每行一个密钥。已保存密钥仅显示脱敏值，保持不变即可继续使用。</p>
                 </div>
                 <div class="form-group full-width">
                     <label for="${modelInputId}">${isVideo ? "视频模型" : "图像模型"}</label>
@@ -1147,12 +1185,37 @@ function renderProviderCard(p, i, isVideo) {
                     <textarea id="${prefix}-defaults-${i}" class="input-glass" rows="2" spellcheck="false" autocomplete="off" placeholder="--size 3840x2160, --quality max, --background transparent, --output_format png" data-sync="${prefix}-defaults" data-index="${i}">${escapeHtml(p.default_params || "")}</textarea>
                     <p class="field-hint">语法与指令附加参数一致：<code>--key value</code>，逗号、分号或换行分隔，不需要的留空即可；以后要加新参数直接写在这里。生成时手动传的同名参数优先，GIF 请求不叠加静态尺寸；仅标准生图与自定义端点会带上除 size 外的参数。</p>
                 </div>
+                ${supportsAsyncAndRefMode ? `
+                <details class="full-width" data-advanced-panel="${i}" ${advIsOpen ? "open" : ""} style="border:1px solid #e5e7eb;border-radius:10px;background:#f9fafb;padding:12px 14px;">
+                    <summary style="cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;font-weight:600;color:#374151;user-select:none;">
+                        <span>${advIsOpen ? "▾" : "▸"} 异步任务与参考图高级选项</span>
+                        <span style="font-size:12px;font-weight:500;color:${advHasCustom ? "#2563eb" : "#6b7280"};">${escapeHtml(advSummaryText)}</span>
+                    </summary>
+                    <div class="node-form-grid" style="margin-top:14px;padding-top:14px;border-top:1px solid #e5e7eb;">
+                        <div class="form-group">
+                            <label>异步生图轮询</label>
+                            <div class="chip-group">${asyncChips}</div>
+                            <p class="field-hint">适用于提交后返回 task_id 与 pending / queued 等状态的异步生图接口；任务已受理后超时不会切换备用节点重复提交。</p>
+                        </div>
+                        <div class="form-group">
+                            <label for="prov-async-timeout-${i}">异步轮询总超时（秒）</label>
+                            <input id="prov-async-timeout-${i}" type="number" class="input-glass" value="${escapeHtml(asyncPollTimeout)}" min="0" max="3600" placeholder="0 表示沿用请求超时" data-sync="prov-async-timeout" data-index="${i}" ${asyncEnabled ? "" : "disabled"}>
+                            <p class="field-hint">${asyncEnabled ? "0 表示沿用请求超时；异步任务建议 120-300 秒。" : "开启左侧「异步轮询」后可单独设置总截止时间。"}</p>
+                        </div>
+                        <div class="form-group">
+                            <label>参考图传输方式</label>
+                            <div class="chip-group">${refModeChips}</div>
+                            <p class="field-hint">若上游不接受 Base64 或 multipart 表单，可选「先上传 URL」，先调 /uploads/images 获取链接再传 image_urls（本地图会生成公开链接，已有公网 URL 直接透传）。</p>
+                        </div>
+                        <div class="form-group">
+                            <label for="prov-max-refs-${i}">最大参考图数量</label>
+                            <input id="prov-max-refs-${i}" type="number" class="input-glass" value="${escapeHtml(maxRefs)}" min="0" max="14" step="1" placeholder="0 表示沿用默认上限" data-sync="prov-max-refs" data-index="${i}">
+                            <p class="field-hint">0 为通道默认上限；可按模型设为 1 / 3 / 5 / 10。</p>
+                        </div>
+                    </div>
+                </details>
+                ` : ""}
                 `}
-                <div class="form-group full-width">
-                    <label for="${prefix}-keys-${i}">API Keys</label>
-                    <textarea id="${prefix}-keys-${i}" class="input-glass" rows="3" spellcheck="false" autocomplete="off" data-sync="${prefix}-keys" data-index="${i}">${escapeHtml(p.api_keys)}</textarea>
-                    <p class="field-hint">每行一个密钥。已保存密钥仅显示脱敏值，保持不变即可继续使用。</p>
-                </div>
             </div>
         </div>
     `;
@@ -1250,6 +1313,32 @@ function readBasicFields() {
     state.show_request_model = byId("show_request_model").checked;
 }
 
+function serializeImageProvider(p) {
+    const out = { ...p };
+    const asyncTask = Boolean(out.async_image_task);
+    const refMode = ["auto", "url_upload", "multipart"].includes(String(out.reference_image_mode || "").toLowerCase())
+        ? String(out.reference_image_mode).toLowerCase()
+        : "auto";
+    const maxRefs = Math.min(14, Math.max(0, parseInt(out.max_reference_images ?? 0, 10) || 0));
+    const asyncTimeout = Math.min(3600, Math.max(0, parseFloat(out.async_poll_timeout ?? 0) || 0));
+    const hasAdvObj = Boolean(out.advanced_options && typeof out.advanced_options === "object");
+    const hasCustomAdv = asyncTask || refMode !== "auto" || maxRefs > 0 || asyncTimeout > 0;
+    delete out.async_image_task;
+    delete out.reference_image_mode;
+    delete out.max_reference_images;
+    delete out.async_poll_timeout;
+    if (hasAdvObj || hasCustomAdv) {
+        out.advanced_options = {
+            ...(hasAdvObj ? out.advanced_options : {}),
+            async_image_task: asyncTask,
+            async_poll_timeout: asyncTimeout,
+            reference_image_mode: refMode,
+            max_reference_images: maxRefs
+        };
+    }
+    return out;
+}
+
 function buildPayload(readForm = true) {
     if (readForm) readBasicFields();
     return {
@@ -1262,7 +1351,7 @@ function buildPayload(readForm = true) {
         optimizer_config: state.optimizer_config,
         router_config: state.router_config,
         presets: state.presets.filter((p) => p.name.trim()).map((p) => `${p.name.trim()}:${p.prompt || ""}`),
-        providers: state.providers,
+        providers: state.providers.map(serializeImageProvider),
         video_providers: state.video_providers,
         verbose_report: state.verbose_report,
         show_generation_time: state.show_generation_time,
@@ -1501,6 +1590,12 @@ function setupEventDelegation() {
                 state.providers[idx].api_type = val;
                 applyImageProviderDefaults(state.providers[idx]);
             }
+            if (sync === "prov-async") {
+                state.providers[idx].async_image_task = val === "true";
+            }
+            if (sync === "prov-ref-mode") {
+                state.providers[idx].reference_image_mode = val;
+            }
             if (sync === "vid-api") state.video_providers[idx].api_type = val;
             if (sync === "prov-model-select") state.providers[idx].model = val;
             if (sync === "vid-model-select") state.video_providers[idx].model = val;
@@ -1552,7 +1647,7 @@ function setupEventDelegation() {
         }
         if (act === "del-preset") animateDel("presets-container", state.presets, idx, renderPresets);
         if (act === "add-provider") {
-            state.providers.push({ id: uniqueProviderId("node_", state.providers), api_type: "openai_image", base_url: "", model: "", available_models: [], api_keys: "", timeout: 60, default_params: "" });
+            state.providers.push({ id: uniqueProviderId("node_", state.providers), api_type: "openai_image", base_url: "", model: "", available_models: [], api_keys: "", timeout: 60, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0 });
             renderProviders();
             renderSelectors();
             animateAdd("providers-container");
@@ -1615,6 +1710,14 @@ function setupEventDelegation() {
         if (s === "prov-id") state.providers[i].id = v;
         if (s === "prov-url") state.providers[i].base_url = v;
         if (s === "prov-time") state.providers[i].timeout = Math.min(3600, Math.max(1, parseFloat(v) || 60));
+        if (s === "prov-max-refs") {
+            const parsed = parseInt(v, 10);
+            state.providers[i].max_reference_images = Number.isFinite(parsed) ? Math.min(14, Math.max(0, parsed)) : 0;
+        }
+        if (s === "prov-async-timeout") {
+            const parsed = parseFloat(v);
+            state.providers[i].async_poll_timeout = Number.isFinite(parsed) ? Math.min(3600, Math.max(0, parsed)) : 0;
+        }
         if (s === "prov-defaults") state.providers[i].default_params = v.trim();
         if (s === "prov-keys") state.providers[i].api_keys = v;
         if (s === "vid-id") state.video_providers[i].id = v;
@@ -1637,6 +1740,17 @@ function setupEventDelegation() {
         }
         setDirty();
     });
+
+    document.body.addEventListener("toggle", (e) => {
+        const panel = e.target;
+        if (!panel || !panel.hasAttribute || !panel.hasAttribute("data-advanced-panel")) return;
+        const idx = parseInt(panel.getAttribute("data-advanced-panel"), 10);
+        if (!Number.isFinite(idx)) return;
+        if (panel.open) expandedAdvancedProviders.add(idx);
+        else expandedAdvancedProviders.delete(idx);
+        const titleSpan = panel.querySelector("summary > span:first-child");
+        if (titleSpan) titleSpan.textContent = `${panel.open ? "▾" : "▸"} 异步任务与参考图高级选项`;
+    }, true);
 
     document.body.addEventListener("keydown", (e) => {
         const input = e.target.closest("[data-model-input]");
@@ -1828,6 +1942,11 @@ async function init() {
         state.providers = (rawConfig.providers || []).map((p) => {
             const availableModels = normalizeModelList(p.available_models?.length ? p.available_models : (p.model || p["模型名称"] || ""));
             const model = p.model && !String(p.model).includes(",") ? p.model : (availableModels[0] || "");
+            const adv = (p.advanced_options && typeof p.advanced_options === "object") ? p.advanced_options : {};
+            const rawAsyncTask = ("async_image_task" in adv) ? adv.async_image_task : p.async_image_task;
+            const rawRefMode = ("reference_image_mode" in adv) ? adv.reference_image_mode : p.reference_image_mode;
+            const rawMaxRefs = ("max_reference_images" in adv) ? adv.max_reference_images : p.max_reference_images;
+            const rawAsyncTimeout = ("async_poll_timeout" in adv) ? adv.async_poll_timeout : p.async_poll_timeout;
             return {
                 ...p,
                 id: p.id || p["节点ID"] || "",
@@ -1838,6 +1957,12 @@ async function init() {
                 timeout: p.timeout || p["超时时间(秒)"] || 60,
                 default_size: String(p.default_size ?? p.default_resolution ?? "").trim(),
                 default_params: String(p.default_params ?? "").trim(),
+                async_image_task: normalizeBool(rawAsyncTask),
+                reference_image_mode: ["auto", "url_upload", "multipart"].includes(String(rawRefMode || "").trim().toLowerCase())
+                    ? String(rawRefMode).trim().toLowerCase()
+                    : "auto",
+                max_reference_images: Math.min(14, Math.max(0, parseInt(rawMaxRefs ?? 0, 10) || 0)),
+                async_poll_timeout: Math.min(3600, Math.max(0, parseFloat(rawAsyncTimeout ?? 0) || 0)),
                 api_keys: normalizeTextAreaKeys(p.api_keys ?? p["API密钥"] ?? "")
             };
         });

@@ -45,6 +45,10 @@ class ProviderConfig:
     default_output_format: str = ""
     default_params: str = ""
     available_models: List[str] = field(default_factory=list)
+    async_image_task: bool = False
+    reference_image_mode: str = "auto"
+    max_reference_images: int = 0
+    async_poll_timeout: float = 0.0
 
     @property
     def has_api_key(self) -> bool:
@@ -451,6 +455,18 @@ def _merge_provider_default_params(raw_provider: Dict[str, Any]) -> str:
     return ", ".join(pairs)
 
 
+def _normalize_reference_image_mode(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return "auto"
+    normalized = re.sub(r"[\s/-]+", "_", raw.lower()).strip("_")
+    if normalized in {"url_upload", "upload_url", "upload", "image_urls", "url"} or "上传" in raw:
+        return "url_upload"
+    if normalized in {"multipart", "form", "form_data"}:
+        return "multipart"
+    return "auto"
+
+
 def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
     if not isinstance(raw_provider, dict):
         raw_provider = {}
@@ -471,6 +487,23 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
         available_models.insert(0, model)
 
     default_timeout = 300.0 if is_video else 60.0
+    adv = raw_provider.get("advanced_options") if isinstance(raw_provider.get("advanced_options"), dict) else {}
+
+    def _adv_get(key: str, default: Any) -> Any:
+        if key in adv:
+            return adv.get(key, default)
+        return raw_provider.get(key, default)
+
+    async_image_task = False if is_video else _to_bool(_adv_get("async_image_task", False), False)
+    reference_image_mode = "auto" if is_video else _normalize_reference_image_mode(
+        _adv_get("reference_image_mode", "auto")
+    )
+    max_reference_images = 0 if is_video else _to_int(
+        _adv_get("max_reference_images", 0), 0, minimum=0, maximum=14
+    )
+    async_poll_timeout = 0.0 if is_video else _to_float(
+        _adv_get("async_poll_timeout", 0.0), 0.0, minimum=0.0, maximum=3600.0
+    )
     return ProviderConfig(
         id=_normalize_scalar_text(raw_provider.get("id", raw_provider.get("节点ID", ""))),
         api_type=api_type,
@@ -494,6 +527,10 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
         default_output_format=_normalize_optional_text(raw_provider.get("default_output_format", "")),
         default_params=_merge_provider_default_params(raw_provider),
         available_models=available_models,
+        async_image_task=async_image_task,
+        reference_image_mode=reference_image_mode,
+        max_reference_images=max_reference_images,
+        async_poll_timeout=async_poll_timeout,
     )
 
 
@@ -511,6 +548,23 @@ def _normalize_provider_configs(config_dict: Dict[str, Any], key: str, is_video:
         raw_provider["model"] = provider.model
         raw_provider["available_models"] = list(provider.available_models)
         raw_provider["default_params"] = provider.default_params
+        if not is_video:
+            has_adv_obj = isinstance(raw_provider.get("advanced_options"), dict)
+            has_non_default_adv = (
+                provider.async_image_task
+                or provider.reference_image_mode != "auto"
+                or provider.max_reference_images > 0
+                or provider.async_poll_timeout > 0
+            )
+            if has_adv_obj or has_non_default_adv:
+                adv_obj = dict(raw_provider.get("advanced_options") or {}) if has_adv_obj else {}
+                adv_obj["async_image_task"] = provider.async_image_task
+                adv_obj["async_poll_timeout"] = provider.async_poll_timeout
+                adv_obj["reference_image_mode"] = provider.reference_image_mode
+                adv_obj["max_reference_images"] = provider.max_reference_images
+                raw_provider["advanced_options"] = adv_obj
+                for legacy_key in ("async_image_task", "async_poll_timeout", "reference_image_mode", "max_reference_images"):
+                    raw_provider.pop(legacy_key, None)
         normalized_raw.append(raw_provider)
         providers.append(provider)
     config_dict[key] = normalized_raw
