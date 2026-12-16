@@ -233,6 +233,12 @@
                 "hint": "仅异步轮询模式生效；0 表示沿用上方请求超时 timeout。建议异步节点设为 120-300。",
                 "default": 0
               },
+              "async_poll_path": {
+                "description": "异步轮询查询路径（可选）",
+                "type": "string",
+                "hint": "留空按提交地址自动推导（优先 {提交地址}/{task_id}，404 时依次回退 {API根路径}/tasks/{task_id} 与 /api/tasks/{task_id}）；非标中转可手动填写相对路径、绝对路径或完整 URL，支持 {task_id} 占位符，例如 /v1/tasks/{task_id}。",
+                "default": ""
+              },
               "reference_image_mode": {
                 "description": "参考图传输方式",
                 "type": "string",

@@ -49,7 +49,7 @@ const mockConfig = {
     router_config: { chain_text2img: "node_1", chain_selfie: "node_1", chain_video: "video_node_1" },
     presets: ["写真:daily smartphone portrait --size 1024x1024"],
     providers: [
-        { id: "node_1", api_type: "openai_image", base_url: "https://api.example.com/v1", model: "gpt-image-2.6-flare", available_models: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"], timeout: 120, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0, api_keys: "" }
+        { id: "node_1", api_type: "openai_image", base_url: "https://api.example.com/v1", model: "gpt-image-2.6-flare", available_models: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"], timeout: 120, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0, async_poll_path: "", api_keys: "" }
     ],
     video_providers: [
         { id: "video_node_1", api_type: "async_task", base_url: "https://api.example.com/v1", model: "veo", available_models: ["veo"], timeout: 300, default_size: "", default_params: "", api_keys: "" }
@@ -1115,8 +1115,10 @@ function renderProviderCard(p, i, isVideo) {
         : "auto";
     const maxRefs = Math.min(14, Math.max(0, parseInt(p.max_reference_images ?? 0, 10) || 0));
     const asyncPollTimeout = Math.min(3600, Math.max(0, parseFloat(p.async_poll_timeout ?? 0) || 0));
+    const asyncPollPath = String(p.async_poll_path ?? "").trim();
     const advSummaryParts = [];
     if (asyncEnabled) advSummaryParts.push(asyncPollTimeout > 0 ? `异步轮询 ${asyncPollTimeout}s` : "异步轮询");
+    if (asyncPollPath) advSummaryParts.push("自定义轮询路径");
     if (refMode === "url_upload") advSummaryParts.push("先上传 URL");
     if (refMode === "multipart") advSummaryParts.push("强制 Multipart");
     if (maxRefs > 0) advSummaryParts.push(`最多 ${maxRefs} 张`);
@@ -1201,6 +1203,11 @@ function renderProviderCard(p, i, isVideo) {
                             <label for="prov-async-timeout-${i}">异步轮询总超时（秒）</label>
                             <input id="prov-async-timeout-${i}" type="number" class="input-glass" value="${escapeHtml(asyncPollTimeout)}" min="0" max="3600" placeholder="0 表示沿用请求超时" data-sync="prov-async-timeout" data-index="${i}" ${asyncEnabled ? "" : "disabled"}>
                             <p class="field-hint">${asyncEnabled ? "0 表示沿用请求超时；异步任务建议 120-300 秒。" : "开启左侧「异步轮询」后可单独设置总截止时间。"}</p>
+                        </div>
+                        <div class="form-group full-width">
+                            <label for="prov-async-poll-path-${i}">异步轮询查询路径（可选）</label>
+                            <input id="prov-async-poll-path-${i}" type="text" class="input-glass" value="${escapeHtml(asyncPollPath)}" placeholder="留空自动推导，如 /v1/tasks/{task_id} 或完整 URL" data-sync="prov-async-poll-path" data-index="${i}" ${asyncEnabled ? "" : "disabled"}>
+                            <p class="field-hint">留空则优先查 {提交地址}/{task_id}，404 时依次回退 {API根路径}/tasks/{task_id} 与 /api/tasks/{task_id}；支持 {task_id} 占位符。</p>
                         </div>
                         <div class="form-group">
                             <label>参考图传输方式</label>
@@ -1321,17 +1328,20 @@ function serializeImageProvider(p) {
         : "auto";
     const maxRefs = Math.min(14, Math.max(0, parseInt(out.max_reference_images ?? 0, 10) || 0));
     const asyncTimeout = Math.min(3600, Math.max(0, parseFloat(out.async_poll_timeout ?? 0) || 0));
+    const asyncPollPath = String(out.async_poll_path ?? "").trim();
     const hasAdvObj = Boolean(out.advanced_options && typeof out.advanced_options === "object");
-    const hasCustomAdv = asyncTask || refMode !== "auto" || maxRefs > 0 || asyncTimeout > 0;
+    const hasCustomAdv = asyncTask || refMode !== "auto" || maxRefs > 0 || asyncTimeout > 0 || Boolean(asyncPollPath);
     delete out.async_image_task;
     delete out.reference_image_mode;
     delete out.max_reference_images;
     delete out.async_poll_timeout;
+    delete out.async_poll_path;
     if (hasAdvObj || hasCustomAdv) {
         out.advanced_options = {
             ...(hasAdvObj ? out.advanced_options : {}),
             async_image_task: asyncTask,
             async_poll_timeout: asyncTimeout,
+            async_poll_path: asyncPollPath,
             reference_image_mode: refMode,
             max_reference_images: maxRefs
         };
@@ -1647,7 +1657,7 @@ function setupEventDelegation() {
         }
         if (act === "del-preset") animateDel("presets-container", state.presets, idx, renderPresets);
         if (act === "add-provider") {
-            state.providers.push({ id: uniqueProviderId("node_", state.providers), api_type: "openai_image", base_url: "", model: "", available_models: [], api_keys: "", timeout: 60, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0 });
+            state.providers.push({ id: uniqueProviderId("node_", state.providers), api_type: "openai_image", base_url: "", model: "", available_models: [], api_keys: "", timeout: 60, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0, async_poll_path: "" });
             renderProviders();
             renderSelectors();
             animateAdd("providers-container");
@@ -1717,6 +1727,9 @@ function setupEventDelegation() {
         if (s === "prov-async-timeout") {
             const parsed = parseFloat(v);
             state.providers[i].async_poll_timeout = Number.isFinite(parsed) ? Math.min(3600, Math.max(0, parsed)) : 0;
+        }
+        if (s === "prov-async-poll-path") {
+            state.providers[i].async_poll_path = v.trim();
         }
         if (s === "prov-defaults") state.providers[i].default_params = v.trim();
         if (s === "prov-keys") state.providers[i].api_keys = v;
@@ -1947,6 +1960,7 @@ async function init() {
             const rawRefMode = ("reference_image_mode" in adv) ? adv.reference_image_mode : p.reference_image_mode;
             const rawMaxRefs = ("max_reference_images" in adv) ? adv.max_reference_images : p.max_reference_images;
             const rawAsyncTimeout = ("async_poll_timeout" in adv) ? adv.async_poll_timeout : p.async_poll_timeout;
+            const rawAsyncPollPath = ("async_poll_path" in adv) ? adv.async_poll_path : p.async_poll_path;
             return {
                 ...p,
                 id: p.id || p["节点ID"] || "",
@@ -1963,6 +1977,7 @@ async function init() {
                     : "auto",
                 max_reference_images: Math.min(14, Math.max(0, parseInt(rawMaxRefs ?? 0, 10) || 0)),
                 async_poll_timeout: Math.min(3600, Math.max(0, parseFloat(rawAsyncTimeout ?? 0) || 0)),
+                async_poll_path: String(rawAsyncPollPath ?? "").trim(),
                 api_keys: normalizeTextAreaKeys(p.api_keys ?? p["API密钥"] ?? "")
             };
         });

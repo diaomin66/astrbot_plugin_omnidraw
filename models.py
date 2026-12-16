@@ -49,6 +49,7 @@ class ProviderConfig:
     reference_image_mode: str = "auto"
     max_reference_images: int = 0
     async_poll_timeout: float = 0.0
+    async_poll_path: str = ""
 
     @property
     def has_api_key(self) -> bool:
@@ -504,6 +505,9 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
     async_poll_timeout = 0.0 if is_video else _to_float(
         _adv_get("async_poll_timeout", 0.0), 0.0, minimum=0.0, maximum=3600.0
     )
+    async_poll_path = "" if is_video else _normalize_optional_text(
+        _adv_get("async_poll_path", "")
+    )
     return ProviderConfig(
         id=_normalize_scalar_text(raw_provider.get("id", raw_provider.get("节点ID", ""))),
         api_type=api_type,
@@ -531,6 +535,7 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
         reference_image_mode=reference_image_mode,
         max_reference_images=max_reference_images,
         async_poll_timeout=async_poll_timeout,
+        async_poll_path=async_poll_path,
     )
 
 
@@ -555,15 +560,23 @@ def _normalize_provider_configs(config_dict: Dict[str, Any], key: str, is_video:
                 or provider.reference_image_mode != "auto"
                 or provider.max_reference_images > 0
                 or provider.async_poll_timeout > 0
+                or bool(provider.async_poll_path)
             )
             if has_adv_obj or has_non_default_adv:
                 adv_obj = dict(raw_provider.get("advanced_options") or {}) if has_adv_obj else {}
                 adv_obj["async_image_task"] = provider.async_image_task
                 adv_obj["async_poll_timeout"] = provider.async_poll_timeout
+                adv_obj["async_poll_path"] = provider.async_poll_path
                 adv_obj["reference_image_mode"] = provider.reference_image_mode
                 adv_obj["max_reference_images"] = provider.max_reference_images
                 raw_provider["advanced_options"] = adv_obj
-                for legacy_key in ("async_image_task", "async_poll_timeout", "reference_image_mode", "max_reference_images"):
+                for legacy_key in (
+                    "async_image_task",
+                    "async_poll_timeout",
+                    "async_poll_path",
+                    "reference_image_mode",
+                    "max_reference_images",
+                ):
                     raw_provider.pop(legacy_key, None)
         normalized_raw.append(raw_provider)
         providers.append(provider)

@@ -525,6 +525,7 @@ def run_browser(channel, output):
             assert adv_page.locator('details[data-advanced-panel="0"]').evaluate("el => el.open")
             choose(adv_panel.get_by_role("combobox").nth(1), "url_upload")
             adv_page.locator("#prov-async-timeout-0").fill("180")
+            adv_page.locator("#prov-async-poll-path-0").fill("/v1/tasks/{task_id}")
             adv_page.locator("#prov-max-refs-0").fill("5")
             adv_page.locator('[data-action="save-config"]').click()
             adv_page.wait_for_function("window.testCalls.length === 1")
@@ -532,10 +533,17 @@ def run_browser(channel, output):
             assert saved_node["advanced_options"] == {
                 "async_image_task": True,
                 "async_poll_timeout": 180,
+                "async_poll_path": "/v1/tasks/{task_id}",
                 "reference_image_mode": "url_upload",
                 "max_reference_images": 5,
             }
-            for flat_key in ("async_image_task", "async_poll_timeout", "reference_image_mode", "max_reference_images"):
+            for flat_key in (
+                "async_image_task",
+                "async_poll_timeout",
+                "async_poll_path",
+                "reference_image_mode",
+                "max_reference_images",
+            ):
                 assert flat_key not in saved_node, flat_key
 
             browser.close()

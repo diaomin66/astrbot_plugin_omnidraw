@@ -279,6 +279,7 @@ class AsyncImageAndUploadTest(unittest.TestCase):
             ],
             get_responses=[
                 FakeResponse(404, {"error": "not found"}),
+                FakeResponse(404, {"error": "not found"}),
                 FakeResponse(200, {"status": "completed", "data": [{"url": "https://relay.example/img.png"}]}),
             ],
         )
@@ -294,7 +295,73 @@ class AsyncImageAndUploadTest(unittest.TestCase):
         self.assertIs(session.post_calls[0]["json"]["watermark"], False)
         self.assertEqual(session.post_calls[0]["json"]["steps"], 20)
         self.assertEqual(session.get_calls[0]["url"], "https://relay.example/v1/images/generations/task_99")
-        self.assertEqual(session.get_calls[1]["url"], "https://relay.example/api/tasks/task_99")
+        self.assertEqual(session.get_calls[1]["url"], "https://relay.example/v1/tasks/task_99")
+        self.assertEqual(session.get_calls[2]["url"], "https://relay.example/api/tasks/task_99")
+
+    def test_polling_4xx_raises_accepted_error_and_blocks_chain_failover(self):
+        for status_code in (401, 403, 404):
+            with self.subTest(status_code=status_code):
+                session = ScriptedSession(
+                    post_responses=[FakeResponse(200, {"id": "tsk_img_4xx", "status": "queued"})],
+                    get_responses=[
+                        FakeResponse(status_code, {"error": {"message": f"http {status_code}"}})
+                        for _ in range(5)
+                    ],
+                )
+                primary = make_provider(id="primary_toapis")
+                backup = make_provider(
+                    id="backup_node",
+                    base_url="https://backup.example/v1",
+                    async_image_task=False,
+                    reference_image_mode="auto",
+                )
+                plugin_cfg = type("Cfg", (), {})()
+                plugin_cfg.chains = {"draw": ["primary_toapis", "backup_node"]}
+                plugin_cfg.get_provider = lambda pid: {"primary_toapis": primary, "backup_node": backup}.get(pid)
+
+                chain = ChainManager(plugin_cfg, session)
+                with self.assertRaises(AsyncTaskAcceptedError) as ctx:
+                    asyncio.run(chain.run_chain_with_metadata("draw", "sunset"))
+                self.assertEqual(ctx.exception.task_id, "tsk_img_4xx")
+                # Must NOT failover to backup_node!
+                self.assertEqual(len(session.post_calls), 1)
+                self.assertIn("api.toapis.com", session.post_calls[0]["url"])
+
+    def test_fallback_preserves_proxy_prefix_and_v1(self):
+        session = ScriptedSession(
+            post_responses=[FakeResponse(200, {"id": "tsk_img_v1", "status": "pending"})],
+            get_responses=[
+                FakeResponse(404, {"error": "not found"}),
+                FakeResponse(200, {"status": "completed", "result": {"data": [{"url": "https://relay.example/out.png"}]}}),
+            ],
+        )
+        cfg = make_provider(
+            base_url="https://relay.example/proxy/v1",
+            async_image_task=True,
+        )
+        provider = OpenAIProvider(cfg, session)
+        out = asyncio.run(provider.generate_image("proxy test"))
+        self.assertEqual(out, "https://relay.example/out.png")
+        self.assertEqual(session.get_calls[0]["url"], "https://relay.example/proxy/v1/images/generations/tsk_img_v1")
+        self.assertEqual(session.get_calls[1]["url"], "https://relay.example/proxy/v1/tasks/tsk_img_v1")
+
+    def test_explicit_async_poll_path_used_directly_without_guessing(self):
+        session = ScriptedSession(
+            post_responses=[FakeResponse(200, {"id": "tsk_custom_1", "status": "queued"})],
+            get_responses=[
+                FakeResponse(200, {"status": "completed", "result": {"data": [{"url": "https://relay.example/direct.png"}]}})
+            ],
+        )
+        cfg = make_provider(
+            base_url="https://relay.example/v1",
+            async_image_task=True,
+            async_poll_path="/v2/jobs/{task_id}/status",
+        )
+        provider = OpenAIProvider(cfg, session)
+        out = asyncio.run(provider.generate_image("explicit path"))
+        self.assertEqual(out, "https://relay.example/direct.png")
+        self.assertEqual(len(session.get_calls), 1)
+        self.assertEqual(session.get_calls[0]["url"], "https://relay.example/v2/jobs/tsk_custom_1/status")
 
     def test_models_parses_nested_advanced_options_and_flat_fallback(self):
         nested = fixtures.models_module._build_provider_config(

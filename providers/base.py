@@ -1139,14 +1139,44 @@ class BaseProvider(ABC):
         return False, ""
 
     @staticmethod
-    def _build_async_poll_urls(submit_endpoint: str, task_id: str) -> List[str]:
+    def _resolve_custom_poll_url(submit_endpoint: str, poll_path: str, encoded_id: str) -> str:
+        raw = str(poll_path or "").strip()
+        if not raw:
+            return ""
+        replaced = raw.replace("{task_id}", encoded_id) if "{task_id}" in raw else (raw.rstrip("/") + "/" + encoded_id)
+        parsed_custom = urlparse(replaced)
+        if parsed_custom.scheme.lower() in {"http", "https"} and parsed_custom.netloc:
+            return replaced
+        parsed_submit = urlparse(submit_endpoint)
+        if replaced.startswith("/"):
+            if parsed_submit.scheme and parsed_submit.netloc:
+                return f"{parsed_submit.scheme}://{parsed_submit.netloc}{replaced}"
+            return replaced
+        api_root = strip_known_endpoint_path(submit_endpoint)
+        return _append_url_path(api_root or submit_endpoint, replaced)
+
+    @classmethod
+    def _build_async_poll_urls(
+        cls, submit_endpoint: str, task_id: str, custom_poll_path: str = ""
+    ) -> List[str]:
         encoded_id = quote(str(task_id).strip(), safe="")
-        primary = submit_endpoint.rstrip("/") + "/" + encoded_id
+        custom = cls._resolve_custom_poll_url(submit_endpoint, custom_poll_path, encoded_id)
+        if custom:
+            return [custom]
+
+        candidates: List[str] = [submit_endpoint.rstrip("/") + "/" + encoded_id]
+        api_root = strip_known_endpoint_path(submit_endpoint)
+        if api_root:
+            candidates.append(_append_url_path(api_root, f"tasks/{encoded_id}"))
         parsed = urlparse(submit_endpoint)
-        fallback = f"{parsed.scheme}://{parsed.netloc}/api/tasks/{encoded_id}" if parsed.scheme and parsed.netloc else ""
-        if fallback and fallback != primary:
-            return [primary, fallback]
-        return [primary]
+        if parsed.scheme and parsed.netloc:
+            candidates.append(f"{parsed.scheme}://{parsed.netloc}/api/tasks/{encoded_id}")
+
+        deduped: List[str] = []
+        for candidate in candidates:
+            if candidate and candidate not in deduped:
+                deduped.append(candidate)
+        return deduped
 
     @staticmethod
     def _extract_async_result_image(
@@ -1189,9 +1219,10 @@ class BaseProvider(ABC):
         *,
         gif_requested: bool = False,
     ) -> str:
-        poll_urls = self._build_async_poll_urls(submit_endpoint, task_id)
-        active_url = poll_urls[0]
-        fallback_tried = False
+        custom_poll_path = str(getattr(self.config, "async_poll_path", "") or "").strip()
+        poll_urls = self._build_async_poll_urls(submit_endpoint, task_id, custom_poll_path=custom_poll_path)
+        poll_url_index = 0
+        active_url = poll_urls[poll_url_index]
         poll_headers = {k: v for k, v in headers.items() if str(k).lower() != "content-type"}
 
         total_timeout = self._effective_async_poll_timeout()
@@ -1226,9 +1257,9 @@ class BaseProvider(ABC):
                     status_code = response.status
                     text = await read_response_text_limited(response)
 
-                if status_code == 404 and not fallback_tried and len(poll_urls) > 1:
-                    fallback_tried = True
-                    active_url = poll_urls[1]
+                if status_code == 404 and poll_url_index + 1 < len(poll_urls):
+                    poll_url_index += 1
+                    active_url = poll_urls[poll_url_index]
                     logger.info(
                         f"🔄 [{self.config.id}] 轮询路径返回 404，回退至备用查询路径: "
                         f"{summarize_url_for_log(active_url)}"
@@ -1251,8 +1282,10 @@ class BaseProvider(ABC):
                     continue
 
                 if status_code >= 400:
-                    raise RuntimeError(
-                        f"异步图片任务 {task_id} 查询失败 HTTP {status_code}: {extract_error_message(text)}"
+                    raise AsyncTaskAcceptedError(
+                        f"异步图片任务 {task_id} 查询失败 HTTP {status_code}: {extract_error_message(text)}（任务已受理，未自动切换备用节点）",
+                        task_id=task_id,
+                        provider_id=self.config.id,
                     )
 
                 try:
@@ -1283,9 +1316,11 @@ class BaseProvider(ABC):
                     return validate_gif_result(image_url) if gif_requested else image_url
 
                 if task_status in ASYNC_TASK_SUCCESS_STATUSES:
-                    raise RuntimeError(
-                        f"异步图片任务 {task_id} 已完成但未找到图片数据: "
-                        + summarize_payload_json_for_log(payload, max_string_length=500)
+                    raise AsyncTaskAcceptedError(
+                        f"异步图片任务 {task_id} 已完成但未找到图片数据（未自动切换备用节点）: "
+                        + summarize_payload_json_for_log(payload, max_string_length=500),
+                        task_id=task_id,
+                        provider_id=self.config.id,
                     )
                 # Unknown/empty status without image yet: keep polling until deadline.
             except asyncio.CancelledError:
