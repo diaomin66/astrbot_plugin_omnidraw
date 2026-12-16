@@ -71,8 +71,8 @@ def fixture_config():
         },
         "router_config": {"chain_text2img": "image,backup", "chain_selfie": "backup,image", "chain_video": "video", "extension": marker},
         "providers": [
-            {"id": "image", "api_type": "openai_image", "base_url": "https://example.invalid/v1", "model": "gpt-image-2.6-flare", "available_models": ["gpt-image-2.6-flare", "gpt-image-1.5"], "timeout": 180, "default_size": "auto", "api_keys": "\u2022\u2022\u2022\u20221234", "extension": marker},
-            {"id": "backup", "api_type": "custom_endpoint", "base_url": "https://example.invalid/create", "model": "custom", "available_models": ["custom"], "timeout": 60, "default_size": "", "api_keys": "\u2022\u2022\u2022\u20225678", "extension": marker},
+            {"id": "image", "api_type": "openai_image", "base_url": "https://example.invalid/v1", "model": "gpt-image-2.6-flare", "available_models": ["gpt-image-2.6-flare", "gpt-image-1.5"], "timeout": 180, "default_size": "auto", "default_params": "", "api_keys": "\u2022\u2022\u2022\u20221234", "extension": marker},
+            {"id": "backup", "api_type": "custom_endpoint", "base_url": "https://example.invalid/create", "model": "custom", "available_models": ["custom"], "timeout": 60, "default_size": "", "default_params": "", "api_keys": "\u2022\u2022\u2022\u20225678", "extension": marker},
         ],
         "video_providers": [
             {"id": "video", "api_type": "async_task", "base_url": "https://example.invalid/v1", "model": "video-model", "available_models": ["video-model"], "timeout": 300, "default_size": "1280x720", "api_keys": "\u2022\u2022\u2022\u20229012", "extension": marker}
@@ -510,6 +510,34 @@ def run_browser(channel, output):
             expect(failed.locator(".toast-enter")).to_contain_text("配置页初始化失败")
             failed.keyboard.press("Control+s")
             assert failed.evaluate("window.badSave === undefined")
+            adv_page = browser.new_page()
+            adv_page.add_init_script(BRIDGE_SCRIPT.replace("CONFIG", json.dumps(source)))
+            adv_page.goto(url)
+            ready(adv_page)
+            navigate(adv_page, "tab-nodes")
+            adv_panel = adv_page.locator('details[data-advanced-panel="0"]')
+            expect(adv_panel).to_be_visible()
+            assert not adv_panel.evaluate("el => el.open")
+            expect(adv_panel.locator("summary")).to_contain_text("默认")
+            adv_panel.locator("summary").click()
+            assert adv_panel.evaluate("el => el.open")
+            choose(adv_panel.get_by_role("combobox").nth(0), "true")
+            assert adv_page.locator('details[data-advanced-panel="0"]').evaluate("el => el.open")
+            choose(adv_panel.get_by_role("combobox").nth(1), "url_upload")
+            adv_page.locator("#prov-async-timeout-0").fill("180")
+            adv_page.locator("#prov-max-refs-0").fill("5")
+            adv_page.locator('[data-action="save-config"]').click()
+            adv_page.wait_for_function("window.testCalls.length === 1")
+            saved_node = adv_page.evaluate("window.testCalls[0].payload.providers[0]")
+            assert saved_node["advanced_options"] == {
+                "async_image_task": True,
+                "async_poll_timeout": 180,
+                "reference_image_mode": "url_upload",
+                "max_reference_images": 5,
+            }
+            for flat_key in ("async_image_task", "async_poll_timeout", "reference_image_mode", "max_reference_images"):
+                assert flat_key not in saved_node, flat_key
+
             browser.close()
     finally:
         server.shutdown()
