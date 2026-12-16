@@ -1,5 +1,6 @@
 """Custom full-endpoint image provider."""
 
+import asyncio
 import base64
 import json
 from typing import Any, Dict, List, Optional
@@ -13,6 +14,7 @@ from ..core.image_options import is_gif_request
 from .base import (
     ASYNC_TASK_FAILURE_STATUSES,
     ASYNC_TASK_PENDING_STATUSES,
+    AsyncTaskAcceptedError,
     BaseProvider,
     extract_async_task_status,
     extract_error_message,
@@ -115,10 +117,19 @@ class CustomEndpointProvider(BaseProvider):
         timeout_obj = aiohttp.ClientTimeout(total=self._effective_submit_timeout())
         logger.info(f"📤 [自定义通道] 请求完整路径: {summarize_url_for_log(endpoint)}")
         logger.info(f"📤 [自定义通道] 请求体摘要: {summarize_payload_json_for_log(payload)}")
-        async with self.session.post(endpoint, json=payload, headers=headers, timeout=timeout_obj) as response:
-            return await self._parse_response(
-                response, endpoint, headers=headers, gif_requested=is_gif_request(payload)
-            )
+        try:
+            async with self.session.post(endpoint, json=payload, headers=headers, timeout=timeout_obj) as response:
+                return await self._parse_response(
+                    response, endpoint, headers=headers, gif_requested=is_gif_request(payload)
+                )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if getattr(self.config, "async_image_task", False):
+                raise AsyncTaskAcceptedError(
+                    f"自定义异步生图提交响应超时（{timeout_obj.total:.0f}s），任务可能已被上游受理，为避免重复提交不自动切换备用节点。",
+                    task_id="unknown(submit_timeout)",
+                    provider_id=self.config.id,
+                ) from exc
+            raise
 
     async def _post_edits_form(
         self,
@@ -148,10 +159,19 @@ class CustomEndpointProvider(BaseProvider):
 
         timeout_obj = aiohttp.ClientTimeout(total=self._effective_submit_timeout())
         logger.info(f"📤 [自定义通道] 以 multipart 请求完整路径: {summarize_url_for_log(endpoint)}")
-        async with self.session.post(endpoint, data=data, headers=headers, timeout=timeout_obj) as response:
-            return await self._parse_response(
-                response, endpoint, headers=headers, gif_requested=is_gif_request(api_kwargs)
-            )
+        try:
+            async with self.session.post(endpoint, data=data, headers=headers, timeout=timeout_obj) as response:
+                return await self._parse_response(
+                    response, endpoint, headers=headers, gif_requested=is_gif_request(api_kwargs)
+                )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if getattr(self.config, "async_image_task", False):
+                raise AsyncTaskAcceptedError(
+                    f"自定义异步生图提交响应超时（{timeout_obj.total:.0f}s），任务可能已被上游受理，为避免重复提交不自动切换备用节点。",
+                    task_id="unknown(submit_timeout)",
+                    provider_id=self.config.id,
+                ) from exc
+            raise
 
     async def _parse_response(
         self,

@@ -1,3 +1,4 @@
+import asyncio
 import aiohttp
 import base64
 import json
@@ -10,6 +11,7 @@ from ..core.image_options import is_gif_request
 from .base import (
     ASYNC_TASK_FAILURE_STATUSES,
     ASYNC_TASK_PENDING_STATUSES,
+    AsyncTaskAcceptedError,
     BaseProvider,
     build_image_edits_endpoint,
     build_image_generations_endpoint,
@@ -54,10 +56,10 @@ class OpenAIProvider(BaseProvider):
             payload["image_urls"] = image_urls
             logger.info(f"📤 [标准通道] 附带参考图 URL 的请求体摘要: {summarize_payload_json_for_log(payload)}")
             headers = {"Content-Type": "application/json", "Authorization": "Bearer " + current_key}
-            async with self.session.post(url, json=payload, headers=headers, timeout=submit_timeout) as response:
-                return await self._parse_response(
-                    response, base_url, submit_url=url, headers=headers, gif_requested=gif_requested
-                )
+            return await self._submit_and_parse(
+                url, headers=headers, submit_timeout=submit_timeout, base_url=base_url,
+                gif_requested=gif_requested, json_payload=payload,
+            )
 
         if ref_images:
             url = build_image_edits_endpoint(
@@ -81,10 +83,10 @@ class OpenAIProvider(BaseProvider):
                 log_payload = {k: v for k, v in payload.items() if not str(k).startswith("image")}
                 logger.info(f"📤 [标准通道] 附带高级参数的请求体摘要: {summarize_payload_json_for_log(log_payload)}")
                 headers = {"Content-Type": "application/json", "Authorization": "Bearer " + current_key}
-                async with self.session.post(url, json=payload, headers=headers, timeout=submit_timeout) as response:
-                    return await self._parse_response(
-                        response, base_url, submit_url=url, headers=headers, gif_requested=gif_requested
-                    )
+                return await self._submit_and_parse(
+                    url, headers=headers, submit_timeout=submit_timeout, base_url=base_url,
+                    gif_requested=gif_requested, json_payload=payload,
+                )
 
             data = aiohttp.FormData()
             for idx, (image_bytes, mime_type) in enumerate(loaded_refs, start=1):
@@ -105,10 +107,10 @@ class OpenAIProvider(BaseProvider):
                 data.add_field(k, str(v))
 
             headers = {"Authorization": "Bearer " + current_key}
-            async with self.session.post(url, data=data, headers=headers, timeout=submit_timeout) as response:
-                return await self._parse_response(
-                    response, base_url, submit_url=url, headers=headers, gif_requested=gif_requested
-                )
+            return await self._submit_and_parse(
+                url, headers=headers, submit_timeout=submit_timeout, base_url=base_url,
+                gif_requested=gif_requested, form_data=data,
+            )
 
         else:
             url = build_image_generations_endpoint(base_url)
@@ -128,10 +130,39 @@ class OpenAIProvider(BaseProvider):
 
             headers = {"Content-Type": "application/json", "Authorization": "Bearer " + current_key}
 
-            async with self.session.post(url, json=payload, headers=headers, timeout=submit_timeout) as response:
+            return await self._submit_and_parse(
+                url, headers=headers, submit_timeout=submit_timeout, base_url=base_url,
+                gif_requested=gif_requested, json_payload=payload,
+            )
+
+    async def _submit_and_parse(
+        self,
+        url: str,
+        *,
+        headers: Dict[str, str],
+        submit_timeout: aiohttp.ClientTimeout,
+        base_url: str,
+        gif_requested: bool,
+        json_payload: Optional[Dict[str, Any]] = None,
+        form_data: Optional[Any] = None,
+    ) -> str:
+        try:
+            if form_data is not None:
+                ctx = self.session.post(url, data=form_data, headers=headers, timeout=submit_timeout)
+            else:
+                ctx = self.session.post(url, json=json_payload, headers=headers, timeout=submit_timeout)
+            async with ctx as response:
                 return await self._parse_response(
                     response, base_url, submit_url=url, headers=headers, gif_requested=gif_requested
                 )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if getattr(self.config, "async_image_task", False):
+                raise AsyncTaskAcceptedError(
+                    f"异步生图提交响应超时（{submit_timeout.total:.0f}s），任务可能已被上游受理，为避免重复提交不自动切换备用节点。",
+                    task_id="unknown(submit_timeout)",
+                    provider_id=self.config.id,
+                ) from exc
+            raise
 
     async def _parse_response(
         self,

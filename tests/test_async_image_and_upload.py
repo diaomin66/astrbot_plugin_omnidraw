@@ -363,6 +363,59 @@ class AsyncImageAndUploadTest(unittest.TestCase):
         self.assertEqual(len(session.get_calls), 1)
         self.assertEqual(session.get_calls[0]["url"], "https://relay.example/v2/jobs/tsk_custom_1/status")
 
+    def test_polling_survives_more_than_five_429_with_retry_after_and_backoff(self):
+        session = ScriptedSession(
+            post_responses=[FakeResponse(200, {"id": "tsk_img_rl", "status": "queued"})],
+            get_responses=[
+                FakeResponse(429, {"error": "rate limit"}, headers={"Retry-After": "0.01"}),
+                FakeResponse(429, {"error": "rate limit"}),
+                FakeResponse(429, {"error": "rate limit"}),
+                FakeResponse(429, {"error": "rate limit"}),
+                FakeResponse(429, {"error": "rate limit"}),
+                FakeResponse(429, {"error": "rate limit"}),
+                FakeResponse(429, {"error": "rate limit"}),
+                FakeResponse(200, {"status": "completed", "result": {"data": [{"url": "https://relay.example/after_429.png"}]}}),
+            ],
+        )
+        provider = OpenAIProvider(make_provider(), session)
+        out = asyncio.run(provider.generate_image("rate limited"))
+        self.assertEqual(out, "https://relay.example/after_429.png")
+        self.assertEqual(len(session.post_calls), 1)
+        self.assertEqual(len(session.get_calls), 8)
+
+    def test_async_submit_timeout_uses_full_node_timeout_and_blocks_chain_failover(self):
+        # 1) Async node uses full node timeout (not capped at 30s) and blocks failover on submit timeout
+        session = ScriptedSession(
+            post_responses=[asyncio.TimeoutError("read timed out")],
+        )
+        primary = make_provider(id="primary_async", timeout=120.0, async_image_task=True)
+        backup = make_provider(id="backup_sync", base_url="https://backup.example/v1", async_image_task=False, reference_image_mode="auto")
+        plugin_cfg = type("Cfg", (), {})()
+        plugin_cfg.chains = {"draw": ["primary_async", "backup_sync"]}
+        plugin_cfg.get_provider = lambda pid: {"primary_async": primary, "backup_sync": backup}.get(pid)
+
+        chain = ChainManager(plugin_cfg, session)
+        with self.assertRaises(AsyncTaskAcceptedError):
+            asyncio.run(chain.run_chain_with_metadata("draw", "slow submit"))
+        self.assertEqual(len(session.post_calls), 1)
+        self.assertEqual(session.post_calls[0]["timeout"].total, 120.0)
+
+        # 2) Sync node still fails over on submit timeout
+        sync_session = ScriptedSession(
+            post_responses=[
+                asyncio.TimeoutError("read timed out"),
+                FakeResponse(200, {"data": [{"url": "https://backup.example/sync_ok.png"}]}),
+            ]
+        )
+        sync_primary = make_provider(id="primary_sync", timeout=90.0, async_image_task=False, reference_image_mode="auto")
+        sync_cfg = type("Cfg", (), {})()
+        sync_cfg.chains = {"draw": ["primary_sync", "backup_sync"]}
+        sync_cfg.get_provider = lambda pid: {"primary_sync": sync_primary, "backup_sync": backup}.get(pid)
+        sync_chain = ChainManager(sync_cfg, sync_session)
+        res = asyncio.run(sync_chain.run_chain_with_metadata("draw", "sync timeout"))
+        self.assertEqual(res.image_url, "https://backup.example/sync_ok.png")
+        self.assertEqual(len(sync_session.post_calls), 2)
+
     def test_models_parses_nested_advanced_options_and_flat_fallback(self):
         nested = fixtures.models_module._build_provider_config(
             {

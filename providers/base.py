@@ -983,9 +983,33 @@ class BaseProvider(ABC):
 
     def _effective_submit_timeout(self) -> float:
         base_timeout = float(getattr(self.config, "timeout", 60.0) or 60.0)
-        if getattr(self.config, "async_image_task", False):
-            return max(1.0, min(self.ASYNC_SUBMIT_TIMEOUT_SECONDS, base_timeout))
+        if not math.isfinite(base_timeout) or base_timeout <= 0:
+            return 60.0
         return max(1.0, base_timeout)
+
+    @staticmethod
+    def _parse_retry_after(headers: Any) -> Optional[float]:
+        if not headers:
+            return None
+        value = None
+        if isinstance(headers, dict):
+            for k, v in headers.items():
+                if str(k).lower() == "retry-after":
+                    value = v
+                    break
+        else:
+            getter = getattr(headers, "get", None)
+            if callable(getter):
+                value = getter("Retry-After") or getter("retry-after")
+        if value is None:
+            return None
+        try:
+            seconds = float(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return min(seconds, 30.0)
 
     @staticmethod
     def _is_public_http_url(source: str) -> bool:
@@ -1231,6 +1255,8 @@ class BaseProvider(ABC):
         poll_interval = max(0.0, float(self.ASYNC_POLL_INTERVAL_SECONDS))
         attempt = 0
         consecutive_errors = 0
+        rate_limit_streak = 0
+        next_sleep = poll_interval
 
         logger.info(
             f"⏳ [{self.config.id}] 异步生图任务已受理 task_id={task_id}，开始轮询 "
@@ -1242,7 +1268,8 @@ class BaseProvider(ABC):
             if remaining <= 0:
                 break
             if attempt:
-                await asyncio.sleep(min(poll_interval, remaining))
+                await asyncio.sleep(min(next_sleep, remaining))
+                next_sleep = poll_interval
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     break
@@ -1255,6 +1282,7 @@ class BaseProvider(ABC):
                     active_url, headers=poll_headers, timeout=request_timeout
                 ) as response:
                     status_code = response.status
+                    response_headers = getattr(response, "headers", None)
                     text = await read_response_text_limited(response)
 
                 if status_code == 404 and poll_url_index + 1 < len(poll_urls):
@@ -1267,8 +1295,22 @@ class BaseProvider(ABC):
                     attempt -= 1
                     continue
 
-                if status_code == 429 or status_code >= 500:
+                if status_code == 429:
+                    rate_limit_streak += 1
+                    retry_after = self._parse_retry_after(response_headers)
+                    if retry_after is not None:
+                        next_sleep = max(poll_interval, retry_after)
+                    else:
+                        next_sleep = min(15.0, poll_interval * (2 ** min(rate_limit_streak - 1, 3)))
+                    logger.warning(
+                        f"⚠️ [{self.config.id}] 轮询任务 {task_id} 触发限流 HTTP 429 "
+                        f"(第 {rate_limit_streak} 次)，{next_sleep:.2f}s 后继续查询，不放弃任务也不重新提交"
+                    )
+                    continue
+
+                if status_code >= 500:
                     consecutive_errors += 1
+                    next_sleep = min(15.0, poll_interval * (2 ** min(consecutive_errors - 1, 2)))
                     logger.warning(
                         f"⚠️ [{self.config.id}] 轮询任务 {task_id} 返回 HTTP {status_code} "
                         f"(连续异常 {consecutive_errors}/{self.ASYNC_POLL_MAX_CONSECUTIVE_ERRORS})，仅重试查询不重新提交"
@@ -1294,6 +1336,8 @@ class BaseProvider(ABC):
                     payload = text
 
                 consecutive_errors = 0
+                rate_limit_streak = 0
+                next_sleep = poll_interval
                 task_status = extract_async_task_status(payload)
                 logger.info(
                     f"⏳ [{self.config.id}] 轮询图片任务 {task_id}，状态: {task_status or 'unknown'} (第 {attempt} 次)"
