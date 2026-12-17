@@ -438,10 +438,9 @@ def _normalize_api_type(value: Any, is_video: bool) -> str:
 
 
 def _merge_provider_default_params(raw_provider: Dict[str, Any]) -> str:
-    """节点默认参数串；旧版本的单字段（尺寸/画质/背景/格式）会折叠进来。"""
-    explicit = _normalize_optional_text(raw_provider.get("default_params", ""))
-    if explicit:
-        return explicit
+    """节点默认参数串；仅在旧配置尚未包含 default_params 键时折叠旧单字段。"""
+    if "default_params" in raw_provider and raw_provider.get("default_params") is not None:
+        return _normalize_optional_text(raw_provider.get("default_params", ""))
     pairs = []
     legacy = (
         ("size", raw_provider.get("default_size", raw_provider.get("default_resolution", ""))),
@@ -508,6 +507,11 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
     async_poll_path = "" if is_video else _normalize_optional_text(
         _adv_get("async_poll_path", "")
     )
+    has_explicit_default_params = (
+        (not is_video)
+        and ("default_params" in raw_provider)
+        and (raw_provider.get("default_params") is not None)
+    )
     return ProviderConfig(
         id=_normalize_scalar_text(raw_provider.get("id", raw_provider.get("节点ID", ""))),
         api_type=api_type,
@@ -525,11 +529,15 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
             minimum=1.0,
             maximum=3600.0,
         ),
-        default_size=_normalize_optional_text(raw_provider.get("default_size", raw_provider.get("default_resolution", ""))),
-        default_quality=_normalize_optional_text(raw_provider.get("default_quality", "")),
-        default_background=_normalize_optional_text(raw_provider.get("default_background", "")),
-        default_output_format=_normalize_optional_text(raw_provider.get("default_output_format", "")),
-        default_params=_merge_provider_default_params(raw_provider),
+        default_size=(
+            ""
+            if has_explicit_default_params
+            else _normalize_optional_text(raw_provider.get("default_size", raw_provider.get("default_resolution", "")))
+        ),
+        default_quality="" if has_explicit_default_params else _normalize_optional_text(raw_provider.get("default_quality", "")),
+        default_background="" if has_explicit_default_params else _normalize_optional_text(raw_provider.get("default_background", "")),
+        default_output_format="" if has_explicit_default_params else _normalize_optional_text(raw_provider.get("default_output_format", "")),
+        default_params="" if is_video else _merge_provider_default_params(raw_provider),
         available_models=available_models,
         async_image_task=async_image_task,
         reference_image_mode=reference_image_mode,
@@ -554,6 +562,14 @@ def _normalize_provider_configs(config_dict: Dict[str, Any], key: str, is_video:
         raw_provider["available_models"] = list(provider.available_models)
         raw_provider["default_params"] = provider.default_params
         if not is_video:
+            for legacy_default_key in (
+                "default_size",
+                "default_resolution",
+                "default_quality",
+                "default_background",
+                "default_output_format",
+            ):
+                raw_provider.pop(legacy_default_key, None)
             has_adv_obj = isinstance(raw_provider.get("advanced_options"), dict)
             has_non_default_adv = (
                 provider.async_image_task

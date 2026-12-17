@@ -188,6 +188,36 @@ class LegacyFieldMigrationTest(unittest.TestCase):
     def test_normalized_raw_is_written_back(self):
         _, config = self.build(default_size="1024x1024")
         self.assertEqual(config["providers"][0]["default_params"], "--size 1024x1024")
+        self.assertNotIn("default_size", config["providers"][0])
+
+    def test_clearing_default_params_does_not_refill_from_legacy_fields(self):
+        provider, config = self.build(
+            default_params="",
+            default_size="3840x2160",
+            default_quality="max",
+            default_background="transparent",
+            default_output_format="png",
+        )
+        self.assertEqual(provider.default_params, "")
+        self.assertEqual(provider.default_size, "")
+        self.assertEqual(provider.default_quality, "")
+        self.assertEqual(provider.default_background, "")
+        self.assertEqual(provider.default_output_format, "")
+        self.assertEqual(config["providers"][0]["default_params"], "")
+        for key in ("default_size", "default_quality", "default_background", "default_output_format"):
+            self.assertNotIn(key, config["providers"][0])
+
+    def test_updating_default_params_does_not_bleed_legacy_fields_into_request(self):
+        provider, _ = self.build(
+            default_params="--image_size 8k, --aspect_ratio 16:9",
+            default_size="3840x2160",
+            default_quality="max",
+            default_background="transparent",
+            default_output_format="png",
+        )
+        manager = ChainManager(None, None)
+        applied = manager._apply_provider_defaults(provider, {})
+        self.assertEqual(applied, {"image_size": "8k", "aspect_ratio": "16:9"})
 
 
 class SchemaDefaultParamsTest(unittest.TestCase):
