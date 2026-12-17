@@ -545,10 +545,18 @@ def convert_openai_image_size_kwargs(
 ) -> Dict[str, Any]:
     """Drop aspect_ratio for the OpenAI image channel; convert it to size.
 
+    When image_size is explicitly provided (e.g. Gemini / Nano Banana gateways
+    that accept image_size + aspect_ratio and reject size alongside image_size),
+    keep both untouched instead of synthesizing a conflicting size.
     An explicit, non-"auto" size wins and aspect_ratio is dropped.
     An invalid ratio is dropped (never sent to OpenAI).
     """
     converted = dict(kwargs)
+    if any(
+        str(key).casefold() == "image_size" and str(value or "").strip()
+        for key, value in converted.items()
+    ):
+        return converted
     ratio = None
     found = False
     for key in list(converted):

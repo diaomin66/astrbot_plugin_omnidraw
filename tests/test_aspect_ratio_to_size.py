@@ -113,6 +113,12 @@ class ConvertOpenAIImageSizeKwargsTest(unittest.TestCase):
             {"size": "512x512"},
         )
 
+    def test_image_size_skips_aspect_ratio_conversion(self):
+        self.assertEqual(
+            convert({"image_size": "8k", "aspect_ratio": "16:9", "thinking_level": "high"}),
+            {"image_size": "8k", "aspect_ratio": "16:9", "thinking_level": "high"},
+        )
+
     def test_duplicate_case_variants_are_all_dropped(self):
         # Found by fuzzing: two case variants can coexist as dict keys,
         # and a leftover one would still be rejected by OpenAI.
