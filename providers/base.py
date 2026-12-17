@@ -6,7 +6,6 @@ import hashlib
 import json
 import ipaddress
 import math
-import mimetypes
 import os
 import re
 import socket
@@ -19,6 +18,22 @@ from astrbot.api import logger
 from ..constants import MAX_IMAGE_BYTES
 from ..models import ProviderConfig
 from ..core.image_options import is_gif_request, normalize_gif_options, provider_supports_gif
+from ..utils import (
+    IMAGE_KIND_TO_EXTENSION,
+    IMAGE_MIME_TO_KIND,
+    detect_image_kind as _image_kind,
+    guess_image_content_type,
+)
+
+_VERSION_SEGMENT_RE = re.compile(r"^v\d+(?:beta\d*)?$", re.IGNORECASE)
+_IMAGE_INDEX_KEY_RE = re.compile(r"image_?\d+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_BASE64_COMPACT_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_BASE64_CHARS_RE = re.compile(r"[A-Za-z0-9+/=\s]+")
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((data:image[^)]+|https?://[^)\s]+)\)")
+_URL_CANDIDATE_RE = re.compile(r"(https?://[^\s\]\)\"']+)")
+_IMAGE_URL_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|bmp|avif|tiff?)(?:$|/)")
+_IMAGE_REL_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|bmp|avif)(?:[?#].*)?$", re.IGNORECASE)
 
 _KEY_ROTATION_LOCK = threading.Lock()
 _KEY_ROTATION_INDEX: Dict[str, int] = {}
@@ -88,11 +103,6 @@ def normalize_base_url(base_url: str) -> str:
     return urlunparse(parsed._replace(path=parsed.path.rstrip("/")))
 
 
-def _replace_url_path(value: str, path: str) -> str:
-    parsed = urlparse(value)
-    return urlunparse(parsed._replace(path=path))
-
-
 def _append_url_path(value: str, suffix: str) -> str:
     parsed = urlparse(value)
     path = parsed.path.rstrip("/") + "/" + suffix.lstrip("/")
@@ -110,10 +120,9 @@ def is_complete_endpoint_url(base_url: str) -> bool:
     segments = [segment for segment in path.split("/") if segment]
     if not segments:
         return False
-    version_like = re.compile(r"^v\d+(?:beta\d*)?$", re.IGNORECASE)
-    if len(segments) == 1 and version_like.fullmatch(segments[0]):
+    if len(segments) == 1 and _VERSION_SEGMENT_RE.fullmatch(segments[0]):
         return False
-    if segments[-1].lower() == "api" or version_like.fullmatch(segments[-1]):
+    if segments[-1].lower() == "api" or _VERSION_SEGMENT_RE.fullmatch(segments[-1]):
         return False
     return True
 
@@ -224,20 +233,12 @@ def build_image_uploads_endpoint(base_url: str) -> str:
 
 def mime_type_to_extension(mime_type: str) -> str:
     normalized = str(mime_type or "").split(";", 1)[0].strip().lower()
-    return {
-        "image/png": ".png",
-        "image/x-png": ".png",
-        "image/jpeg": ".jpg",
-        "image/jpg": ".jpg",
-        "image/pjpeg": ".jpg",
-        "image/webp": ".webp",
-        "image/gif": ".gif",
-        "image/bmp": ".bmp",
-        "image/x-ms-bmp": ".bmp",
-        "image/tiff": ".tiff",
-        "image/x-tiff": ".tiff",
-        "image/avif": ".avif",
-    }.get(normalized, ".png")
+    kind = IMAGE_MIME_TO_KIND.get(normalized)
+    return IMAGE_KIND_TO_EXTENSION.get(kind, ".png") if kind else ".png"
+
+
+def encode_image_bytes_to_data_url(image_bytes: bytes, mime_type: str) -> str:
+    return f"data:{mime_type};base64," + base64.b64encode(image_bytes).decode("ascii")
 
 
 def extract_async_task_status(payload: Any) -> str:
@@ -334,33 +335,6 @@ def next_api_key(provider_id: str, api_keys: List[str], scope: str = "") -> str:
         return key
 
 
-def guess_image_content_type(image_path_or_url: str, content_type: str = "", fallback: str = "image/png") -> str:
-    media_type = str(content_type or "").strip().split(";", 1)[0].strip()
-    if media_type.startswith("image/"):
-        return media_type
-    source = str(image_path_or_url or "")
-    lowered = source.lower()
-    if lowered.startswith("data:"):
-        header = source.split(",", 1)[0]
-        media_type = header[5:].split(";", 1)[0].strip()
-        if media_type.startswith("image/"):
-            return media_type
-    if lowered.endswith(".jpg") or lowered.endswith(".jpeg"):
-        return "image/jpeg"
-    if lowered.endswith(".webp"):
-        return "image/webp"
-    if lowered.endswith(".gif"):
-        return "image/gif"
-    if lowered.endswith(".avif"):
-        return "image/avif"
-    if lowered.endswith(".bmp"):
-        return "image/bmp"
-    if lowered.endswith(".tif") or lowered.endswith(".tiff"):
-        return "image/tiff"
-    guessed = mimetypes.guess_type(source)[0] or ""
-    return guessed if guessed.startswith("image/") else fallback
-
-
 def _validated_image_content_type(source: str, advertised_content_type: str = "") -> str:
     advertised = str(advertised_content_type or "").split(";", 1)[0].strip().lower()
     if advertised:
@@ -374,39 +348,8 @@ def _validated_image_content_type(source: str, advertised_content_type: str = ""
     return guessed
 
 
-def _image_kind(payload: bytes) -> str:
-    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if payload.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if payload.startswith((b"GIF87a", b"GIF89a")):
-        return "gif"
-    if len(payload) >= 12 and payload.startswith(b"RIFF") and payload[8:12] == b"WEBP":
-        return "webp"
-    if payload.startswith(b"BM"):
-        return "bmp"
-    if payload.startswith((b"II*\x00", b"MM\x00*")):
-        return "tiff"
-    if len(payload) >= 12 and payload[4:8] == b"ftyp" and payload[8:12] in {b"avif", b"avis"}:
-        return "avif"
-    return ""
-
-
 def _image_kind_matches_mime(kind: str, mime_type: str) -> bool:
-    expected = {
-        "image/png": "png",
-        "image/x-png": "png",
-        "image/jpeg": "jpeg",
-        "image/jpg": "jpeg",
-        "image/pjpeg": "jpeg",
-        "image/gif": "gif",
-        "image/webp": "webp",
-        "image/bmp": "bmp",
-        "image/x-ms-bmp": "bmp",
-        "image/tiff": "tiff",
-        "image/x-tiff": "tiff",
-        "image/avif": "avif",
-    }.get(str(mime_type or "").split(";", 1)[0].strip().lower())
+    expected = IMAGE_MIME_TO_KIND.get(str(mime_type or "").split(";", 1)[0].strip().lower())
     return bool(kind and expected and kind == expected)
 
 
@@ -497,7 +440,7 @@ def filter_provider_api_kwargs(kwargs: Dict[str, Any], provider_id: str = "") ->
     for key, value in kwargs.items():
         key_text = str(key)
         lowered = key_text.casefold()
-        if lowered in RESERVED_PROVIDER_PARAMETER_KEYS or re.fullmatch(r"image_?\d+", lowered):
+        if lowered in RESERVED_PROVIDER_PARAMETER_KEYS or _IMAGE_INDEX_KEY_RE.fullmatch(lowered):
             blocked.append(key_text)
             continue
         filtered[key] = value
@@ -596,7 +539,6 @@ def convert_openai_image_size_kwargs(
 
 
 SENSITIVE_LOG_KEY_MARKERS = ("key", "token", "secret", "authorization", "password")
-IMAGE_LOG_KEY_MARKERS = ("image", "b64", "base64", "binary_data")
 PROMPT_LOG_KEY_MARKERS = ("prompt", "input_text")
 TEXT_PROMPT_LOG_KEYS = {"text", "input"}
 DATA_IMAGE_URL_RE = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+", re.IGNORECASE)
@@ -646,13 +588,13 @@ def extract_error_message(payload: Any) -> str:
 
 
 def _looks_like_base64_blob(text: str) -> bool:
-    compact = re.sub(r"\s+", "", text)
+    compact = _WHITESPACE_RE.sub("", text)
     if len(compact) < 120 or len(compact) % 4:
         return False
-    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", compact):
+    if not _BASE64_COMPACT_RE.fullmatch(compact):
         return False
     try:
-        base64.b64decode(compact, validate=True)
+        base64.b64decode(compact[:120], validate=True)
         return True
     except Exception:
         return False
@@ -750,19 +692,8 @@ def extract_image_url_from_response(
     """Extract an image URL or data URL from common image/chat/responses shapes."""
 
     def check_inline_size(value: str) -> None:
-        if max_inline_bytes is not None and len(re.sub(r"\s+", "", value)) > 4 * ((max_inline_bytes + 2) // 3):
+        if max_inline_bytes is not None and len(_WHITESPACE_RE.sub("", value)) > 4 * ((max_inline_bytes + 2) // 3):
             raise ValueError(f"返回图片超过 {max_inline_bytes // 1024 // 1024} MiB 上限，请减少帧数或尺寸。")
-
-    def likely_base64(value: str) -> bool:
-        text = value.strip()
-        if not re.fullmatch(r"[A-Za-z0-9+/=\s]+", text):
-            return False
-        check_inline_size(text)
-        try:
-            decoded = base64.b64decode(text, validate=False)
-            return len(text) >= 80 or bool(_image_kind(decoded[:32]))
-        except Exception:
-            return False
 
     def from_text(text: str) -> str:
         text = str(text or "").strip()
@@ -779,10 +710,10 @@ def extract_image_url_from_response(
                 nested_image = walk(nested)
                 if nested_image:
                     return nested_image
-        markdown_match = re.search(r"!\[[^\]]*\]\((data:image[^)]+|https?://[^)\s]+)\)", text)
+        markdown_match = _MARKDOWN_IMAGE_RE.search(text)
         if markdown_match:
             return resolve_response_url(markdown_match.group(1), base_url)
-        url_match = re.search(r"(https?://[^\s\]\)\"']+)", text)
+        url_match = _URL_CANDIDATE_RE.search(text)
         if url_match:
             candidate = url_match.group(1).rstrip(".,;:!?，。；：！？>")
             parsed = urlparse(candidate)
@@ -790,7 +721,7 @@ def extract_image_url_from_response(
             query = parsed.query.lower()
             if (
                 text == candidate
-                or re.search(r"\.(?:png|jpe?g|webp|gif|bmp|avif|tiff?)(?:$|/)", path)
+                or _IMAGE_URL_EXT_RE.search(path)
                 or "format=image" in query
             ):
                 return resolve_response_url(candidate, base_url)
@@ -802,11 +733,16 @@ def extract_image_url_from_response(
             extracted = from_text(text)
             if extracted:
                 return extracted
-            if assume_base64 and likely_base64(text):
-                compact = re.sub(r"\s+", "", text)
-                header = base64.b64decode(compact[:48], validate=False)
-                kind = _image_kind(header) or "png"
-                return f"data:image/{kind};base64," + compact
+            if assume_base64 and _BASE64_CHARS_RE.fullmatch(text):
+                compact = _WHITESPACE_RE.sub("", text)
+                check_inline_size(compact)
+                try:
+                    header = base64.b64decode(compact[:48], validate=False)
+                except Exception:
+                    return ""
+                kind = _image_kind(header)
+                if len(text) >= 80 or kind:
+                    return f"data:image/{kind or 'png'};base64," + compact
             return ""
         return walk(value)
 
@@ -824,7 +760,7 @@ def extract_image_url_from_response(
         mime_type = str(value.get("mimeType") or value.get("mime_type") or "image/png").strip() or "image/png"
         if not mime_type.split(";", 1)[0].lower().startswith("image/"):
             return ""
-        compact_data = re.sub(r"\s+", "", data)
+        compact_data = _WHITESPACE_RE.sub("", data)
         check_inline_size(compact_data)
         try:
             base64.b64decode(compact_data, validate=True)
@@ -896,7 +832,7 @@ def extract_image_url_from_response(
                 return image
             if isinstance(image_value, str):
                 text = image_value.strip()
-                if re.search(r"\.(?:png|jpe?g|webp|gif|bmp|avif)(?:[?#].*)?$", text, re.IGNORECASE):
+                if _IMAGE_REL_EXT_RE.search(text):
                     return resolve_response_url(text, base_url)
 
         for key in ("url", "image_url", "uri"):
@@ -914,7 +850,6 @@ def extract_image_url_from_response(
         for key in (
             "data",
             "images",
-            "image",
             "output",
             "output_text",
             "result",
@@ -923,10 +858,7 @@ def extract_image_url_from_response(
             "message",
             "content",
             "text",
-            "candidates",
             "parts",
-            "inlineData",
-            "inline_data",
             "artifacts",
             "generations",
         ):
@@ -949,7 +881,7 @@ def validate_gif_result(image_ref: str) -> str:
     header, separator, encoded = image_ref.partition(",")
     if not separator or ";base64" not in header.lower():
         raise ValueError("GIF 返回数据不是有效的 Base64 图片。")
-    compact = re.sub(r"\s+", "", encoded)
+    compact = _WHITESPACE_RE.sub("", encoded)
     if len(compact) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
         raise ValueError("GIF 返回文件超过 20 MiB 上限，请减少帧数或尺寸。")
     try:
@@ -963,9 +895,85 @@ def validate_gif_result(image_ref: str) -> str:
     return "data:image/gif;base64," + compact
 
 
+async def read_reference_image_bytes(
+    image_path_or_url: str,
+    session: aiohttp.ClientSession,
+    *,
+    url_validator: Any = None,
+    log_prefix: str = "",
+) -> Tuple[bytes, str]:
+    """Read and validate a reference image from data URL, HTTP(S) URL, or local file."""
+    source = str(image_path_or_url or "").strip()
+    if not source:
+        raise RuntimeError("参考图地址为空")
+
+    if source.lower().startswith("data:"):
+        header, separator, encoded = source.partition(",")
+        media_type = header[5:].split(";", 1)[0].strip().lower()
+        if not separator or ";base64" not in header.lower():
+            raise RuntimeError("参考图 Data URL 必须使用 Base64 编码")
+        mime_type = _validated_image_content_type(source, media_type)
+        compact = _WHITESPACE_RE.sub("", encoded)
+        if len(compact) > ((MAX_REFERENCE_IMAGE_BYTES + 2) // 3) * 4 + 4:
+            raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
+        try:
+            payload = base64.b64decode(compact, validate=True)
+        except Exception as exc:
+            raise RuntimeError(f"Base64 参考图解析失败: {exc}") from exc
+        if len(payload) > MAX_REFERENCE_IMAGE_BYTES:
+            raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
+        return _validate_image_payload(payload, mime_type, "data URL"), mime_type
+
+    parsed = urlparse(source)
+    if parsed.scheme.lower() in {"http", "https"}:
+        if log_prefix:
+            logger.info(f"{log_prefix} 正在下载网络参考图并转码...")
+        validator = url_validator or _validate_remote_reference_url
+        headers = {"User-Agent": "Mozilla/5.0"}
+        current_url = source
+        for redirect_count in range(4):
+            await asyncio.to_thread(validator, current_url)
+            async with session.get(
+                current_url,
+                headers=headers,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as response:
+                if 300 <= response.status < 400:
+                    location = str(response.headers.get("Location", "") or "").strip()
+                    if not location or redirect_count >= 3:
+                        raise RuntimeError("参考图重定向次数过多或缺少目标地址")
+                    current_url = urljoin(current_url, location)
+                    continue
+                if response.status != 200:
+                    raise RuntimeError(f"参考图下载失败，服务器返回状态码: {response.status}")
+                response_headers = getattr(response, "headers", None) or {}
+                mime_type = _validated_image_content_type(
+                    current_url,
+                    response_headers.get("Content-Type", ""),
+                )
+                payload = await read_response_bytes_limited(response, max_bytes=MAX_REFERENCE_IMAGE_BYTES)
+                return _validate_image_payload(payload, mime_type, current_url), mime_type
+        raise RuntimeError("参考图重定向次数过多")
+
+    if not os.path.exists(source):
+        raise RuntimeError(f"本地参考图不存在: {source}")
+    if not os.path.isfile(source):
+        raise RuntimeError(f"本地参考图不是普通文件: {source}")
+    if os.path.islink(source):
+        raise RuntimeError(f"本地参考图不允许使用符号链接: {source}")
+    if os.path.getsize(source) > MAX_REFERENCE_IMAGE_BYTES:
+        raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
+    mime_type = _validated_image_content_type(source)
+    with open(source, "rb") as image_file:
+        payload = image_file.read(MAX_REFERENCE_IMAGE_BYTES + 1)
+    if len(payload) > MAX_REFERENCE_IMAGE_BYTES:
+        raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
+    return _validate_image_payload(payload, mime_type, source), mime_type
+
+
 class BaseProvider(ABC):
     ASYNC_POLL_INTERVAL_SECONDS = 2.0
-    ASYNC_SUBMIT_TIMEOUT_SECONDS = 30.0
     ASYNC_POLL_REQUEST_TIMEOUT_SECONDS = 15.0
     ASYNC_POLL_MAX_CONSECUTIVE_ERRORS = 5
     UPLOAD_REQUEST_TIMEOUT_SECONDS = 30.0
@@ -1030,27 +1038,44 @@ class BaseProvider(ABC):
         except Exception:
             return False
 
-    @classmethod
-    def _get_cached_upload_url(cls, endpoint: str, api_key: str, image_bytes: bytes) -> str:
+    @staticmethod
+    def _upload_cache_key(endpoint: str, api_key: str, image_bytes: bytes) -> Tuple[str, str, str]:
         key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
         content_hash = hashlib.sha256(image_bytes).hexdigest()
-        cache_key = (endpoint, key_hash, content_hash)
+        return (endpoint, key_hash, content_hash)
+
+    @classmethod
+    def _get_cached_upload_url(
+        cls,
+        endpoint: str,
+        api_key: str,
+        image_bytes: bytes,
+        *,
+        cache_key: Optional[Tuple[str, str, str]] = None,
+    ) -> str:
+        resolved_key = cache_key or cls._upload_cache_key(endpoint, api_key, image_bytes)
         now = time.monotonic()
         with _UPLOAD_URL_CACHE_LOCK:
-            entry = _UPLOAD_URL_CACHE.get(cache_key)
+            entry = _UPLOAD_URL_CACHE.get(resolved_key)
             if not entry:
                 return ""
             expires_at, url = entry
             if now >= expires_at:
-                _UPLOAD_URL_CACHE.pop(cache_key, None)
+                _UPLOAD_URL_CACHE.pop(resolved_key, None)
                 return ""
             return url
 
     @classmethod
-    def _set_cached_upload_url(cls, endpoint: str, api_key: str, image_bytes: bytes, url: str) -> None:
-        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
-        content_hash = hashlib.sha256(image_bytes).hexdigest()
-        cache_key = (endpoint, key_hash, content_hash)
+    def _set_cached_upload_url(
+        cls,
+        endpoint: str,
+        api_key: str,
+        image_bytes: bytes,
+        url: str,
+        *,
+        cache_key: Optional[Tuple[str, str, str]] = None,
+    ) -> None:
+        resolved_key = cache_key or cls._upload_cache_key(endpoint, api_key, image_bytes)
         now = time.monotonic()
         with _UPLOAD_URL_CACHE_LOCK:
             expired = [k for k, (exp, _) in _UPLOAD_URL_CACHE.items() if now >= exp]
@@ -1059,7 +1084,7 @@ class BaseProvider(ABC):
             while len(_UPLOAD_URL_CACHE) >= _UPLOAD_URL_CACHE_MAX_ENTRIES:
                 oldest_key = next(iter(_UPLOAD_URL_CACHE))
                 _UPLOAD_URL_CACHE.pop(oldest_key, None)
-            _UPLOAD_URL_CACHE[cache_key] = (now + _UPLOAD_URL_CACHE_TTL_SECONDS, url)
+            _UPLOAD_URL_CACHE[resolved_key] = (now + _UPLOAD_URL_CACHE_TTL_SECONDS, url)
 
     async def upload_reference_image(
         self,
@@ -1073,7 +1098,8 @@ class BaseProvider(ABC):
         if not upload_url:
             raise ValueError("无法构造参考图上传地址 /uploads/images。")
 
-        cached_url = self._get_cached_upload_url(upload_url, api_key, image_bytes)
+        cache_key = self._upload_cache_key(upload_url, api_key, image_bytes)
+        cached_url = self._get_cached_upload_url(upload_url, api_key, image_bytes, cache_key=cache_key)
         if cached_url:
             logger.info(f"[{self.config.id}] 命中参考图上传缓存（第 {index} 张）")
             return cached_url
@@ -1113,7 +1139,7 @@ class BaseProvider(ABC):
             raise RuntimeError(
                 "参考图上传成功但未返回 URL: " + summarize_payload_json_for_log(payload, max_string_length=300)
             )
-        self._set_cached_upload_url(upload_url, api_key, image_bytes, public_url)
+        self._set_cached_upload_url(upload_url, api_key, image_bytes, public_url, cache_key=cache_key)
         return public_url
 
     async def prepare_reference_image_urls(
@@ -1383,6 +1409,7 @@ class BaseProvider(ABC):
                 raise
             except Exception as exc:
                 consecutive_errors += 1
+                next_sleep = min(15.0, poll_interval * (2 ** min(consecutive_errors - 1, 2)))
                 logger.warning(
                     f"⚠️ [{self.config.id}] 轮询任务 {task_id} 网络异常 "
                     f"({consecutive_errors}/{self.ASYNC_POLL_MAX_CONSECUTIVE_ERRORS}): {exc}"
@@ -1399,6 +1426,132 @@ class BaseProvider(ABC):
             task_id=task_id,
             provider_id=self.config.id,
         )
+
+    def _build_edits_form_data(
+        self,
+        loaded_refs: List[Tuple[bytes, str]],
+        prompt: str,
+        api_kwargs: Dict[str, Any],
+        *,
+        field_name: str = "image[]",
+    ) -> aiohttp.FormData:
+        data = aiohttp.FormData()
+        for idx, (image_bytes, mime_type) in enumerate(loaded_refs, start=1):
+            ext = mime_type_to_extension(mime_type)
+            data.add_field(
+                field_name,
+                image_bytes,
+                filename=f"reference_{idx}{ext}",
+                content_type=mime_type,
+            )
+        data.add_field("prompt", prompt)
+        data.add_field("model", self.config.model)
+        data.add_field("n", "1")
+        for k, v in api_kwargs.items():
+            data.add_field(k, str(v))
+        return data
+
+    async def _submit_image_request(
+        self,
+        url: str,
+        *,
+        headers: Dict[str, str],
+        base_url: str,
+        gif_requested: bool,
+        json_payload: Optional[Dict[str, Any]] = None,
+        form_data: Optional[Any] = None,
+        allow_implicit_poll: bool = False,
+        require_json: bool = True,
+        channel_label: str = "",
+    ) -> str:
+        submit_timeout = aiohttp.ClientTimeout(total=self._effective_submit_timeout())
+        try:
+            if form_data is not None:
+                ctx = self.session.post(url, data=form_data, headers=headers, timeout=submit_timeout)
+            else:
+                ctx = self.session.post(url, json=json_payload, headers=headers, timeout=submit_timeout)
+            async with ctx as response:
+                return await self._parse_image_response(
+                    response,
+                    base_url,
+                    submit_url=url,
+                    headers=headers,
+                    gif_requested=gif_requested,
+                    allow_implicit_poll=allow_implicit_poll,
+                    require_json=require_json,
+                    channel_label=channel_label,
+                )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if getattr(self.config, "async_image_task", False):
+                prefix = f"{channel_label}" if channel_label else ""
+                raise AsyncTaskAcceptedError(
+                    f"{prefix}异步生图提交响应超时（{submit_timeout.total:.0f}s），任务可能已被上游受理，为避免重复提交不自动切换备用节点。",
+                    task_id="unknown(submit_timeout)",
+                    provider_id=self.config.id,
+                ) from exc
+            raise
+
+    async def _parse_image_response(
+        self,
+        response: aiohttp.ClientResponse,
+        base_url: str,
+        *,
+        submit_url: str = "",
+        headers: Optional[Dict[str, str]] = None,
+        gif_requested: bool = False,
+        allow_implicit_poll: bool = False,
+        require_json: bool = True,
+        channel_label: str = "",
+    ) -> str:
+        status = response.status
+        response_text = await read_response_text_limited(response)
+        if status >= 400:
+            err_prefix = f"💥 {channel_label} API 返回错误摘要: " if channel_label else "💥 API 返回错误摘要: "
+            logger.error(err_prefix + summarize_response_text_for_log(response_text, max_string_length=500))
+            raise RuntimeError("HTTP " + str(status) + ": " + extract_error_message(response_text))
+
+        try:
+            payload: Any = json.loads(response_text)
+        except Exception:
+            if require_json:
+                raise ValueError(
+                    "API 返回结构异常，响应不是 JSON: " + summarize_response_text_for_log(response_text)
+                )
+            payload = response_text
+
+        task_status = extract_async_task_status(payload)
+        if task_status in ASYNC_TASK_FAILURE_STATUSES:
+            fail_prefix = f"{channel_label}异步图片任务失败: " if channel_label else "异步图片任务提交后即失败: "
+            raise RuntimeError(fail_prefix + extract_error_message(payload))
+
+        poll_endpoint = submit_url or build_image_generations_endpoint(base_url)
+        should_poll, task_id = self.should_poll_async_task(payload, allow_implicit=allow_implicit_poll)
+        if should_poll and task_status in ASYNC_TASK_PENDING_STATUSES:
+            return await self.poll_async_image_task(
+                poll_endpoint, task_id, headers or {}, gif_requested=gif_requested
+            )
+
+        image_url = extract_image_url_from_response(
+            payload, base_url, max_inline_bytes=MAX_IMAGE_BYTES if gif_requested else None
+        )
+        if image_url:
+            return validate_gif_result(image_url) if gif_requested else image_url
+
+        if should_poll:
+            return await self.poll_async_image_task(
+                poll_endpoint, task_id, headers or {}, gif_requested=gif_requested
+            )
+
+        if isinstance(payload, (dict, list, tuple)):
+            summary = summarize_payload_json_for_log(payload, max_string_length=500)
+        else:
+            summary = summarize_text_for_log(str(payload), max_string_length=500)
+        missing_prefix = (
+            f"{channel_label}接口返回结构异常，未找到图片数据: "
+            if channel_label
+            else "API 返回结构异常，未找到图片数据: "
+        )
+        raise ValueError(missing_prefix + summary)
 
     def get_current_key(self) -> str:
         scope = f"image:{self.config.api_type}:{normalize_base_url(self.config.base_url)}"
@@ -1417,72 +1570,12 @@ class BaseProvider(ABC):
         return filter_provider_api_kwargs(kwargs, self.config.id)
 
     async def read_reference_image(self, image_path_or_url: str) -> Tuple[bytes, str]:
-        source = str(image_path_or_url or "").strip()
-        if not source:
-            raise RuntimeError("参考图地址为空")
-
-        if source.lower().startswith("data:"):
-            header, separator, encoded = source.partition(",")
-            media_type = header[5:].split(";", 1)[0].strip().lower()
-            if not separator or ";base64" not in header.lower():
-                raise RuntimeError("参考图 Data URL 必须使用 Base64 编码")
-            mime_type = _validated_image_content_type(source, media_type)
-            compact = re.sub(r"\s+", "", encoded)
-            if len(compact) > ((MAX_REFERENCE_IMAGE_BYTES + 2) // 3) * 4 + 4:
-                raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
-            try:
-                payload = base64.b64decode(compact, validate=True)
-            except Exception as exc:
-                raise RuntimeError(f"Base64 参考图解析失败: {exc}")
-            if len(payload) > MAX_REFERENCE_IMAGE_BYTES:
-                raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
-            return _validate_image_payload(payload, mime_type, "data URL"), mime_type
-
-        parsed = urlparse(source)
-        if parsed.scheme.lower() in {"http", "https"}:
-            logger.info(f"[{self.config.id}] 正在下载网络参考图并转码...")
-            headers = {"User-Agent": "Mozilla/5.0"}
-            current_url = source
-            for redirect_count in range(4):
-                await asyncio.to_thread(_validate_remote_reference_url, current_url)
-                async with self.session.get(
-                    current_url,
-                    headers=headers,
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as response:
-                    if 300 <= response.status < 400:
-                        location = str(response.headers.get("Location", "") or "").strip()
-                        if not location or redirect_count >= 3:
-                            raise RuntimeError("参考图重定向次数过多或缺少目标地址")
-                        current_url = urljoin(current_url, location)
-                        continue
-                    if response.status != 200:
-                        raise RuntimeError(f"参考图下载失败，服务器返回状态码: {response.status}")
-                    response_headers = getattr(response, "headers", None) or {}
-                    mime_type = _validated_image_content_type(
-                        current_url,
-                        response_headers.get("Content-Type", ""),
-                    )
-                    payload = await read_response_bytes_limited(response, max_bytes=MAX_REFERENCE_IMAGE_BYTES)
-                    return _validate_image_payload(payload, mime_type, current_url), mime_type
-            raise RuntimeError("参考图重定向次数过多")
-
-        if not os.path.exists(source):
-            raise RuntimeError(f"本地参考图不存在: {source}")
-        if not os.path.isfile(source):
-            raise RuntimeError(f"本地参考图不是普通文件: {source}")
-        if os.path.islink(source):
-            raise RuntimeError(f"本地参考图不允许使用符号链接: {source}")
-        file_size = os.path.getsize(source)
-        if file_size > MAX_REFERENCE_IMAGE_BYTES:
-            raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
-        mime_type = _validated_image_content_type(source)
-        with open(source, "rb") as image_file:
-            payload = image_file.read(MAX_REFERENCE_IMAGE_BYTES + 1)
-        if len(payload) > MAX_REFERENCE_IMAGE_BYTES:
-            raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
-        return _validate_image_payload(payload, mime_type, source), mime_type
+        return await read_reference_image_bytes(
+            image_path_or_url,
+            self.session,
+            url_validator=_validate_remote_reference_url,
+            log_prefix=f"[{self.config.id}]",
+        )
 
     async def load_reference_images(
         self,
@@ -1504,29 +1597,6 @@ class BaseProvider(ABC):
                 raise RuntimeError(f"参考图总大小超过 {MAX_REFERENCE_TOTAL_BYTES} 字节上限")
             loaded.append((payload, mime_type))
         return loaded
-
-    def encode_local_image_to_base64(self, image_path: str) -> Optional[str]:
-        """将本地图片文件转为 API 兼容的 Base64 字符串"""
-        if not image_path or not os.path.isfile(image_path):
-            return None
-
-        logger.info(f"[{self.config.id}] 正在将本地参考图转为 Base64: {image_path}")
-        try:
-            if os.path.getsize(image_path) > MAX_REFERENCE_IMAGE_BYTES:
-                raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
-            if os.path.islink(image_path):
-                raise RuntimeError("本地参考图不允许使用符号链接")
-            mime_type = _validated_image_content_type(image_path)
-            with open(image_path, "rb") as image_file:
-                payload = image_file.read(MAX_REFERENCE_IMAGE_BYTES + 1)
-                if len(payload) > MAX_REFERENCE_IMAGE_BYTES:
-                    raise RuntimeError(f"单张参考图超过 {MAX_REFERENCE_IMAGE_BYTES} 字节上限")
-                _validate_image_payload(payload, mime_type, image_path)
-                encoded_string = base64.b64encode(payload).decode('utf-8')
-                return f"data:{mime_type};base64,{encoded_string}"
-        except Exception as e:
-            logger.error(f"❌ 读取本地图片失败: {e}")
-            return None
 
     def get_reference_images(self, **kwargs: Any) -> List[str]:
         refs: List[str] = []

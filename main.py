@@ -15,6 +15,7 @@ import os
 import random
 import re
 import socket
+import stat as stat_mod
 import threading
 import time
 import uuid
@@ -52,6 +53,7 @@ from .constants import (
     DEFAULT_BATCH_LIMIT,
     DEFAULT_DRAW_ERROR_MESSAGE,
     DEFAULT_DRAW_PENDING_MESSAGE,
+    DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB,
     DEFAULT_SELFIE_ERROR_MESSAGE,
     DEFAULT_SELFIE_PENDING_MESSAGE,
     MAX_IMAGE_BYTES,
@@ -60,11 +62,20 @@ from .constants import (
 from .core.chain_manager import ChainManager, ChainRunResult
 from .core.image_options import is_gif_request, normalize_gif_options
 from .core.parser import CommandParser
-from .core.persona_manager import PersonaManager
+from .core.persona_manager import PersonaManager, is_chibi_ref_path
 from .core.prompt_optimizer import PromptOptimizer
 from .core.video_manager import VideoManager
-from .models import PLUGIN_AUTHOR, PLUGIN_NAME, PLUGIN_VERSION, PluginConfig, _cleanup_unused_persona_refs
+from .models import (
+    DEFAULT_CACHE_CLEANUP_INTERVAL_HOURS,
+    DEFAULT_MAX_CACHE_SIZE_MB,
+    PLUGIN_AUTHOR,
+    PLUGIN_NAME,
+    PLUGIN_VERSION,
+    PluginConfig,
+    _cleanup_unused_persona_refs,
+)
 from .utils import (
+    detect_image_kind,
     guess_image_content_type,
     handle_errors,
     save_image_bytes,
@@ -81,6 +92,7 @@ except ImportError:
         File = None
 
 PAGE_PREVIEW_IMAGE_BYTES = 80 * 1024 * 1024
+MAX_INLINE_IMAGE_BYTES = DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB * 1024 * 1024
 MAX_PAGE_IMAGE_TOKENS = 4096
 NATIVE_ACTIVE_PERSONA_FILE_PREFIX = "files/persona_config/persona_ref_image/"
 CACHE_DIR_NAMES = ("temp_images", "user_refs")
@@ -108,8 +120,6 @@ CACHE_IMAGE_EXTENSIONS = frozenset({
     ".tiff",
     ".jfif",
 })
-DEFAULT_CACHE_CLEANUP_INTERVAL_HOURS = 24
-DEFAULT_MAX_CACHE_SIZE_MB = 512
 LEGACY_COMMAND_PREFIXES = ("/", "!", "！", ".")
 PRESET_VIEW_COMMANDS = ("查看预设",)
 PRESET_LIST_COMMANDS = ("查看预设", "极速宏")
@@ -165,6 +175,8 @@ CONFIG_KEYS = {
     "verbose_report",
     "show_generation_time",
     "show_request_model",
+    "send_large_image_as_file",
+    "large_image_file_threshold_mb",
     "persona_name",
     "persona_base_prompt",
     "persona_ref_image",
@@ -357,34 +369,40 @@ class OmniDrawPlugin(Star):
             self._usage_stats = self._normalize_usage_stats(self._usage_stats)
             return self._usage_stats
 
-    def _persist_usage_stats(self) -> None:
-        with self._usage_lock:
-            os.makedirs(self.data_dir, exist_ok=True)
-            tmp_path = f"{self.usage_stats_path}.{uuid.uuid4().hex}.tmp"
-            try:
-                with open(tmp_path, "w", encoding="utf-8") as file:
-                    json.dump(self._current_usage_stats(), file, ensure_ascii=False, indent=4)
-                os.replace(tmp_path, self.usage_stats_path)
-            except Exception as exc:
-                logger.error(f"[OmniDraw] 生图统计保存失败: {exc}", exc_info=True)
+    def _atomic_write_json(self, path: str, payload: Dict[str, Any]) -> None:
+        os.makedirs(os.path.dirname(path) or self.data_dir, exist_ok=True)
+        tmp_path = f"{path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as file:
+                json.dump(payload, file, ensure_ascii=False, indent=4)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
                 try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
+                    os.remove(tmp_path)
                 except OSError:
                     pass
 
+    def _persist_usage_stats(self) -> None:
+        with self._usage_lock:
+            try:
+                self._atomic_write_json(self.usage_stats_path, self._current_usage_stats())
+            except Exception as exc:
+                logger.error(f"[OmniDraw] 生图统计保存失败: {exc}", exc_info=True)
+
     def _usage_stats_for_page(self) -> Dict[str, Any]:
         with self._usage_lock:
-            stats = copy.deepcopy(self._normalize_usage_stats(self._usage_stats))
-            self._usage_stats = copy.deepcopy(stats)
+            stats = self._normalize_usage_stats(self._usage_stats)
+            self._usage_stats = stats
+            stats_copy = copy.deepcopy(stats)
         users = sorted(
-            stats.get("users", {}).values(),
+            stats_copy.get("users", {}).values(),
             key=lambda item: (-self._to_nonnegative_int(item.get("count", 0)), str(item.get("user_id", ""))),
         )
         limit = self._daily_image_limit()
         return {
-            "date": stats.get("date", self._today_key()),
-            "total": stats.get("total", 0),
+            "date": stats_copy.get("date", self._today_key()),
+            "total": stats_copy.get("total", 0),
             "users": users,
             "quota": {
                 "enabled": limit > 0,
@@ -442,15 +460,7 @@ class OmniDrawPlugin(Star):
         return cleaned
 
     def _merge_config_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        def merge(base: Any, updates: Any) -> Any:
-            if isinstance(base, dict) and isinstance(updates, dict):
-                merged = copy.deepcopy(base)
-                for key, value in updates.items():
-                    merged[key] = merge(merged.get(key), value)
-                return merged
-            return copy.deepcopy(updates)
-
-        return merge(self.raw_config, payload)
+        return self._merge_dicts(self.raw_config, payload)
 
     def _api_key_lines(self, value: Any) -> List[str]:
         if isinstance(value, (list, tuple)):
@@ -616,7 +626,6 @@ class OmniDrawPlugin(Star):
             marked = []
             for item in items:
                 if isinstance(item, dict):
-                    item = copy.deepcopy(item)
                     item["__template_key"] = str(item.get("__template_key") or template_key)
                 marked.append(item)
             return marked
@@ -636,6 +645,16 @@ class OmniDrawPlugin(Star):
         if config.get("providers") or config.get("video_providers") or config.get("presets"):
             return True
         if config.get("verbose_report"):
+            return True
+        if config.get("send_large_image_as_file") is False:
+            return True
+        if (
+            "large_image_file_threshold_mb" in config
+            and self._to_nonnegative_int(
+                config.get("large_image_file_threshold_mb", DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB),
+                DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB,
+            ) != DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB
+        ):
             return True
 
         permission_config = config.get("permission_config")
@@ -756,9 +775,12 @@ class OmniDrawPlugin(Star):
     def _merge_dicts(base: Any, updates: Any) -> Any:
         """深合并：updates 覆盖 base 的同名键，base 独有的键保留。"""
         if isinstance(base, dict) and isinstance(updates, dict):
-            merged = copy.deepcopy(base)
+            merged: Dict[str, Any] = {}
+            for key, value in base.items():
+                if key not in updates:
+                    merged[key] = copy.deepcopy(value)
             for key, value in updates.items():
-                merged[key] = OmniDrawPlugin._merge_dicts(merged.get(key), value)
+                merged[key] = OmniDrawPlugin._merge_dicts(base.get(key), value)
             return merged
         return copy.deepcopy(updates)
 
@@ -783,20 +805,9 @@ class OmniDrawPlugin(Star):
             return self._merge_dicts(persisted_config, native_config)
         if persisted_has_payload:
             return persisted_config
-        if native_has_payload:
+        if native_has_payload or native_config:
             return native_config
-        if native_config:
-            return native_config
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as file:
-                    data = json.load(file)
-                if isinstance(data, dict):
-                    return self._clean_runtime_config(data)
-                logger.warning("[OmniDraw] 本地配置不是 JSON 对象，已回退到 AstrBot 原生配置。")
-            except Exception as exc:
-                logger.error(f"[OmniDraw] 读取本地持久化配置失败: {exc}", exc_info=True)
-        return native_config
+        return persisted_config or native_config
 
     def _apply_runtime_config(self, raw_config: Dict[str, Any]) -> None:
         previous = getattr(self, "plugin_config", None)
@@ -832,19 +843,8 @@ class OmniDrawPlugin(Star):
 
     def _persist_config(self) -> None:
         with self._config_lock:
-            os.makedirs(self.data_dir, exist_ok=True)
-            tmp_path = f"{self.config_path}.{uuid.uuid4().hex}.tmp"
-            try:
-                with open(tmp_path, "w", encoding="utf-8") as file:
-                    json.dump(self.raw_config, file, ensure_ascii=False, indent=4)
-                os.replace(tmp_path, self.config_path)
-                self._persist_config_mtime = self._get_mtime(self.config_path)
-            finally:
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+            self._atomic_write_json(self.config_path, self.raw_config)
+            self._persist_config_mtime = self._get_mtime(self.config_path)
 
     def _safe_update_context_config(self) -> None:
         if self._native_config is not None and hasattr(self._native_config, "save_config"):
@@ -876,6 +876,50 @@ class OmniDrawPlugin(Star):
         except Exception as exc:
             logger.warning(f"[OmniDraw] AstrBot 主配置同步失败，已保留本地持久化配置: {exc}")
 
+    def _commit_config_under_lock(
+        self,
+        build_candidate: Callable[[], Dict[str, Any]],
+        *,
+        after_apply: Optional[Callable[[bool], None]] = None,
+        rollback_log_label: str = "配置",
+    ) -> bool:
+        previous_raw = copy.deepcopy(self.raw_config)
+        previous_runtime = (
+            self.plugin_config,
+            self.persona_manager,
+            self.video_manager,
+            self.prompt_optimizer,
+        )
+        persisted_candidate = False
+        changed = False
+        try:
+            candidate = self._prepare_runtime_config(build_candidate())
+            if candidate != self.raw_config:
+                changed = True
+                self.raw_config = candidate
+                self._persist_config()
+                persisted_candidate = True
+                self._apply_runtime_config(candidate)
+            if after_apply is not None:
+                after_apply(changed)
+        except Exception:
+            self.raw_config = previous_raw
+            (
+                self.plugin_config,
+                self.persona_manager,
+                self.video_manager,
+                self.prompt_optimizer,
+            ) = previous_runtime
+            if persisted_candidate:
+                try:
+                    self._persist_config()
+                except Exception as rollback_exc:
+                    logger.error(f"[OmniDraw] {rollback_log_label}回滚持久化失败: {rollback_exc}", exc_info=True)
+            raise
+        if changed:
+            self._cleanup_persona_refs()
+        return changed
+
     def _refresh_from_native_config_if_changed(self) -> None:
         if not self._native_config_path:
             return
@@ -898,24 +942,8 @@ class OmniDrawPlugin(Star):
                 self._native_config_mtime = current_mtime
                 self._native_config_signature = current_signature
                 return
-            previous_raw = copy.deepcopy(self.raw_config)
-            previous_runtime = (
-                self.plugin_config,
-                self.persona_manager,
-                self.video_manager,
-                self.prompt_optimizer,
-            )
-            persisted_candidate = False
-            try:
-                # 合并而不是整体替换：原生缺字段时不要冲掉自存档里的设置
-                candidate = self._prepare_runtime_config(
-                    self._merge_dicts(self.raw_config, native_config)
-                )
-                if candidate != self.raw_config:
-                    self.raw_config = candidate
-                    self._persist_config()
-                    persisted_candidate = True
-                    self._apply_runtime_config(candidate)
+
+            def _sync_native_state(_changed: bool) -> None:
                 self._native_config_stamp = stamp
                 self._native_config_mtime = current_mtime
                 self._native_config_signature = current_signature
@@ -923,21 +951,13 @@ class OmniDrawPlugin(Star):
                     self._native_config.clear()
                     self._native_config.update(self._config_for_native_page())
                 logger.info("[OmniDraw] 已从 AstrBot 原生配置热同步最新设置。")
-            except Exception:
-                self.raw_config = previous_raw
-                (
-                    self.plugin_config,
-                    self.persona_manager,
-                    self.video_manager,
-                    self.prompt_optimizer,
-                ) = previous_runtime
-                if persisted_candidate:
-                    try:
-                        self._persist_config()
-                    except Exception as rollback_exc:
-                        logger.error(f"[OmniDraw] 原生配置热同步回滚持久化失败: {rollback_exc}", exc_info=True)
-                raise
-            self._cleanup_persona_refs()
+
+            # 合并而不是整体替换：原生缺字段时不要冲掉自存档里的设置
+            self._commit_config_under_lock(
+                lambda: self._merge_dicts(self.raw_config, native_config),
+                after_apply=_sync_native_state,
+                rollback_log_label="原生配置热同步",
+            )
 
     def _read_page_config(self, compact: bool) -> Dict[str, Any]:
         with self._config_lock:
@@ -954,16 +974,22 @@ class OmniDrawPlugin(Star):
         config = await asyncio.to_thread(self._read_page_config, True)
         return jsonify(config)
 
+    def _read_usage_stats(self) -> Dict[str, Any]:
+        self._refresh_from_native_config_if_changed()
+        return self._usage_stats_for_page()
+
+    def _read_cache_stats(self) -> Dict[str, Any]:
+        self._refresh_from_native_config_if_changed()
+        return self._cache_stats_for_page()
+
     async def get_usage_stats_handler(self):
         self._event_loop = asyncio.get_running_loop()
-        await asyncio.to_thread(self._refresh_from_native_config_if_changed)
-        stats = await asyncio.to_thread(self._usage_stats_for_page)
+        stats = await asyncio.to_thread(self._read_usage_stats)
         return jsonify({"success": True, "stats": stats})
 
     async def get_cache_stats_handler(self):
         self._event_loop = asyncio.get_running_loop()
-        await asyncio.to_thread(self._refresh_from_native_config_if_changed)
-        stats = await asyncio.to_thread(self._cache_stats_for_page)
+        stats = await asyncio.to_thread(self._read_cache_stats)
         return jsonify({"success": True, "stats": stats})
 
     def _config_for_page(self, compact: bool = False) -> Dict[str, Any]:
@@ -978,15 +1004,13 @@ class OmniDrawPlugin(Star):
             for profile in profiles:
                 if not isinstance(profile, dict):
                     continue
-                raw_profile_images = profile.get("persona_ref_image", [])
-                if not isinstance(raw_profile_images, list):
-                    raw_profile_images = [raw_profile_images] if raw_profile_images else []
-                profile["persona_ref_image"] = self._image_refs_for_page(raw_profile_images, compact=compact)
+                profile["persona_ref_image"] = self._image_refs_for_page(
+                    self._as_config_list(profile.get("persona_ref_image", [])), compact=compact
+                )
 
-        raw_images = persona_config.get("persona_ref_image", [])
-        if not isinstance(raw_images, list):
-            raw_images = [raw_images] if raw_images else []
-        persona_config["persona_ref_image"] = self._image_refs_for_page(raw_images, compact=compact)
+        persona_config["persona_ref_image"] = self._image_refs_for_page(
+            self._as_config_list(persona_config.get("persona_ref_image", [])), compact=compact
+        )
         return page_config
 
     def _page_persona_refs(self) -> Dict[str, Any]:
@@ -1105,15 +1129,8 @@ class OmniDrawPlugin(Star):
             return
 
         def normalize_refs(value: Any) -> List[str]:
-            if isinstance(value, list):
-                raw_refs = value
-            elif value:
-                raw_refs = [value]
-            else:
-                raw_refs = []
-
             refs = []
-            for ref in raw_refs:
+            for ref in self._as_config_list(value):
                 ref_str = str(ref or "")
                 if not ref_str:
                     continue
@@ -1239,48 +1256,29 @@ class OmniDrawPlugin(Star):
         with self._config_lock:
             if getattr(self, "_native_config_path", ""):
                 self._refresh_from_native_config_if_changed()
-            previous_raw = copy.deepcopy(self.raw_config)
-            previous_runtime = (
-                self.plugin_config,
-                self.persona_manager,
-                self.video_manager,
-                self.prompt_optimizer,
+
+            def _build_candidate() -> Dict[str, Any]:
+                copied = copy.deepcopy(new_config)
+                self._normalize_saved_page_images(copied)
+                self._restore_masked_api_keys(copied)
+                return self._merge_config_payload(copied)
+
+            self._commit_config_under_lock(
+                _build_candidate,
+                after_apply=lambda changed: self._safe_update_context_config() if changed else None,
+                rollback_log_label="配置",
             )
-            persisted_candidate = False
-            try:
-                new_config = copy.deepcopy(new_config)
-                self._normalize_saved_page_images(new_config)
-                self._restore_masked_api_keys(new_config)
-                candidate = self._prepare_runtime_config(self._merge_config_payload(new_config))
-                if candidate == self.raw_config:
-                    return {"success": True, "message": "配置已保存，热重载生效。", "persona_refs": self._page_persona_refs()}
-                self.raw_config = candidate
-                self._persist_config()
-                persisted_candidate = True
-                self._apply_runtime_config(candidate)
-                self._safe_update_context_config()
-            except Exception:
-                self.raw_config = previous_raw
-                (
-                    self.plugin_config,
-                    self.persona_manager,
-                    self.video_manager,
-                    self.prompt_optimizer,
-                ) = previous_runtime
-                if persisted_candidate:
-                    try:
-                        self._persist_config()
-                    except Exception as rollback_exc:
-                        logger.error(f"[OmniDraw] 配置回滚持久化失败: {rollback_exc}", exc_info=True)
-                raise
-            self._cleanup_persona_refs()
             return {"success": True, "message": "配置已保存，热重载生效。", "persona_refs": self._page_persona_refs()}
+
+    def _clear_cache_for_page(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        self._refresh_from_native_config_if_changed()
+        result = self._clear_cache_images(reason="webui")
+        stats = self._cache_stats_for_page()
+        return result, stats
 
     async def clear_cache_handler(self):
         self._event_loop = asyncio.get_running_loop()
-        await asyncio.to_thread(self._refresh_from_native_config_if_changed)
-        result = await asyncio.to_thread(lambda: self._clear_cache_images(reason="webui"))
-        stats = await asyncio.to_thread(self._cache_stats_for_page)
+        result, stats = await asyncio.to_thread(self._clear_cache_for_page)
         return jsonify({"success": True, "message": "缓存已清理。", "cleanup": result, "stats": stats})
 
     def _create_background_task(
@@ -1419,17 +1417,17 @@ class OmniDrawPlugin(Star):
                     if not self._is_cache_image_file(file_path, root_path):
                         continue
                     try:
-                        stat = os.stat(file_path)
+                        st = os.stat(file_path)
                     except OSError:
                         continue
-                    if not os.path.isfile(file_path):
+                    if not stat_mod.S_ISREG(st.st_mode):
                         continue
                     files.append(
                         {
                             "cache_name": cache_name,
                             "path": file_path,
-                            "bytes": max(0, int(stat.st_size)),
-                            "mtime": float(stat.st_mtime),
+                            "bytes": max(0, int(st.st_size)),
+                            "mtime": float(st.st_mtime),
                         }
                     )
         return files
@@ -1440,20 +1438,13 @@ class OmniDrawPlugin(Star):
             if value < 1024 or unit == "GB":
                 return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
             value /= 1024
-        return f"{value:.1f} GB"
 
-    def _cache_stats_for_page(self) -> Dict[str, Any]:
+    def _cache_stats_from_files(self, files: List[Dict[str, Any]]) -> Dict[str, Any]:
         dir_paths = self._cache_dir_paths()
         dir_stats = {
-            name: {
-                "count": 0,
-                "bytes": 0,
-                "human_size": "0 B",
-            }
-            for name, path in dir_paths.items()
+            name: {"count": 0, "bytes": 0, "human_size": "0 B"}
+            for name in dir_paths
         }
-
-        files = self._iter_cache_image_files()
         for item in files:
             stats = dir_stats.get(item["cache_name"])
             if not stats:
@@ -1479,6 +1470,9 @@ class OmniDrawPlugin(Star):
             "image_extensions": sorted(CACHE_IMAGE_EXTENSIONS),
             "scanned_at": int(time.time()),
         }
+
+    def _cache_stats_for_page(self) -> Dict[str, Any]:
+        return self._cache_stats_from_files(self._iter_cache_image_files())
 
     def _delete_cache_files(
         self,
@@ -1514,7 +1508,7 @@ class OmniDrawPlugin(Star):
                 result["skipped_count"] += 1
                 continue
             try:
-                file_size = os.path.getsize(file_path) if os.path.exists(file_path) else int(item.get("bytes", 0))
+                file_size = os.path.getsize(file_path)
                 with self._cache_lease_lock:
                     if self._cache_leases.get(file_path, 0) > 0:
                         result["skipped_count"] += 1
@@ -1538,8 +1532,9 @@ class OmniDrawPlugin(Star):
         return result
 
     def _clear_cache_images(self, reason: str = "manual") -> Dict[str, Any]:
-        before = self._cache_stats_for_page()
-        result = self._delete_cache_files(self._iter_cache_image_files(), reason=reason)
+        files = self._iter_cache_image_files()
+        before = self._cache_stats_from_files(files)
+        result = self._delete_cache_files(files, reason=reason)
         result["before"] = before["total"]
         result["after"] = self._cache_stats_for_page()["total"]
         logger.info(
@@ -1730,12 +1725,6 @@ class OmniDrawPlugin(Star):
                 value = False
         return bool(value)
 
-    def _event_command_text(self, event: AstrMessageEvent, allow_bare: bool = False) -> str:
-        return self._command_text_without_prefix(
-            self._get_event_text(event),
-            allow_bare=allow_bare or self._event_is_at_or_wake_command(event),
-        )
-
     def _stop_event_if_possible(self, event: AstrMessageEvent) -> None:
         stop_event = getattr(event, "stop_event", None)
         if callable(stop_event):
@@ -1860,25 +1849,7 @@ class OmniDrawPlugin(Star):
         return b"".join(chunks)
 
     def _looks_like_image_bytes(self, image_bytes: bytes) -> bool:
-        if not image_bytes:
-            return False
-        if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-            return True
-        if image_bytes.startswith(b"\xff\xd8\xff"):
-            return True
-        if image_bytes.startswith((b"GIF87a", b"GIF89a", b"BM")):
-            return True
-        if image_bytes.startswith((b"II*\x00", b"MM\x00*")):
-            return True
-        if len(image_bytes) >= 12 and image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
-            return True
-        if (
-            len(image_bytes) >= 12
-            and image_bytes[4:8] == b"ftyp"
-            and image_bytes[8:12] in {b"avif", b"avis"}
-        ):
-            return True
-        return False
+        return bool(detect_image_kind(image_bytes[:32]))
 
     def _is_path_within_root(self, path: str, root: str) -> bool:
         try:
@@ -1892,22 +1863,16 @@ class OmniDrawPlugin(Star):
         abs_path = os.path.abspath(str(path or ""))
         if not abs_path or not os.path.isfile(abs_path) or os.path.islink(abs_path):
             raise ValueError("本地参考图必须是可读取的普通文件")
-        if allowed_root:
-            if not self._is_path_within_root(abs_path, allowed_root):
-                raise ValueError("本地参考图不在允许目录内")
-            if not self._is_path_within_root(os.path.realpath(abs_path), os.path.realpath(allowed_root)):
-                raise ValueError("本地参考图不在允许目录内")
+        if allowed_root and not self._is_path_within_root(abs_path, allowed_root):
+            raise ValueError("本地参考图不在允许目录内")
         current = os.path.abspath(allowed_root or os.path.dirname(abs_path))
-        try:
-            relative = os.path.relpath(abs_path, current)
-            for component in relative.split(os.sep):
-                if component in {"", "."}:
-                    continue
-                current = os.path.join(current, component)
-                if os.path.islink(current):
-                    raise ValueError("本地参考图路径不允许包含符号链接")
-        except ValueError:
-            raise
+        relative = os.path.relpath(abs_path, current)
+        for component in relative.split(os.sep):
+            if component in {"", "."}:
+                continue
+            current = os.path.join(current, component)
+            if os.path.islink(current):
+                raise ValueError("本地参考图路径不允许包含符号链接")
         if os.path.getsize(abs_path) > MAX_IMAGE_BYTES:
             raise ValueError(f"图片超过大小限制 {MAX_IMAGE_BYTES // 1024 // 1024}MB")
         with open(abs_path, "rb") as file:
@@ -1985,6 +1950,7 @@ class OmniDrawPlugin(Star):
         save_dir = os.path.join(self.data_dir, "user_refs")
         os.makedirs(save_dir, exist_ok=True)
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        saved_to_user_refs = False
 
         session_obj = session
         session_owner = False
@@ -2000,7 +1966,7 @@ class OmniDrawPlugin(Star):
                         max_data_url_chars = (MAX_IMAGE_BYTES * 4 // 3) + 4096
                         if len(img_ref) > max_data_url_chars:
                             raise ValueError("Base64 图片超过大小限制")
-                        decoded, content_type = split_data_url(img_ref)
+                        decoded, content_type = await asyncio.to_thread(split_data_url, img_ref)
                         if len(decoded) > MAX_IMAGE_BYTES:
                             raise ValueError("Base64 图片超过大小限制")
                         if not self._looks_like_image_bytes(decoded[:32]):
@@ -2015,13 +1981,14 @@ class OmniDrawPlugin(Star):
                             content_type,
                         )
                         processed_paths.append(file_path)
+                        saved_to_user_refs = True
                     except (IndexError, ValueError, binascii.Error, OSError) as exc:
                         logger.warning(f"[OmniDraw] Base64 参考图处理失败: {exc}")
                     continue
 
                 if not lowered_ref.startswith(("http://", "https://")):
                     try:
-                        processed_paths.append(self._validate_local_image_path(img_ref))
+                        processed_paths.append(await asyncio.to_thread(self._validate_local_image_path, img_ref))
                     except (OSError, ValueError) as exc:
                         logger.warning(f"[OmniDraw] 本地参考图处理失败: {exc}")
                     continue
@@ -2047,6 +2014,7 @@ class OmniDrawPlugin(Star):
                             content_type,
                         )
                         processed_paths.append(file_path)
+                        saved_to_user_refs = True
                         break
                     except Exception as exc:
                         if attempt == 3:
@@ -2056,7 +2024,8 @@ class OmniDrawPlugin(Star):
                         else:
                             await asyncio.sleep(1)
 
-            await asyncio.to_thread(lambda: self._prune_cache_if_needed("user_refs", protected_paths=processed_paths))
+            if saved_to_user_refs:
+                await asyncio.to_thread(lambda: self._prune_cache_if_needed("user_refs", protected_paths=processed_paths))
         finally:
             if session_owner:
                 await session_obj.close()
@@ -2070,110 +2039,91 @@ class OmniDrawPlugin(Star):
         limit = self.plugin_config.max_batch_count or DEFAULT_BATCH_LIMIT
         return min(max(1, parsed_count), max(1, limit))
 
-    def _get_event_user_id(self, event: AstrMessageEvent) -> str:
-        try:
-            sender_id = event.get_sender_id()
-            if sender_id:
-                return str(sender_id)
-        except Exception:
-            pass
-
-        message_obj = getattr(event, "message_obj", None)
-        for attr in ("sender_id", "user_id", "member_id"):
-            value = getattr(event, attr, None) or getattr(message_obj, attr, None)
-            if value:
-                return str(value)
-        return "unknown"
-
-    def _get_event_user_label(self, event: AstrMessageEvent) -> str:
-        for method_name in ("get_sender_name", "get_sender_nickname"):
+    @staticmethod
+    def _call_event_method(event: Any, *method_names: str) -> Any:
+        for method_name in method_names:
             method = getattr(event, method_name, None)
             if callable(method):
                 try:
                     value = method()
                     if value:
-                        return str(value)
+                        return value
                 except Exception:
                     pass
+        return None
 
-        message_obj = getattr(event, "message_obj", None)
-        sender = getattr(message_obj, "sender", None)
-        for obj in (sender, message_obj, event):
-            for attr in ("nickname", "card", "username", "name", "sender_name"):
+    @staticmethod
+    def _first_attr(objects: Iterable[Any], attrs: Iterable[str]) -> Any:
+        for obj in objects:
+            if obj is None:
+                continue
+            for attr in attrs:
                 value = getattr(obj, attr, None)
                 if value:
-                    return str(value)
-        return ""
+                    return value
+        return None
+
+    def _get_event_user_id(self, event: AstrMessageEvent) -> str:
+        sender_id = self._call_event_method(event, "get_sender_id")
+        if sender_id:
+            return str(sender_id)
+        message_obj = getattr(event, "message_obj", None)
+        value = self._first_attr((event, message_obj), ("sender_id", "user_id", "member_id"))
+        return str(value) if value else "unknown"
+
+    def _get_event_user_label(self, event: AstrMessageEvent) -> str:
+        value = self._call_event_method(event, "get_sender_name", "get_sender_nickname")
+        if value:
+            return str(value)
+        message_obj = getattr(event, "message_obj", None)
+        sender = getattr(message_obj, "sender", None)
+        value = self._first_attr(
+            (sender, message_obj, event),
+            ("nickname", "card", "username", "name", "sender_name"),
+        )
+        return str(value) if value else ""
 
     def _event_is_group_message(self, event: AstrMessageEvent) -> bool:
-        method = getattr(event, "get_message_type", None)
-        if callable(method):
-            try:
-                value = method()
-                raw_value = getattr(value, "value", value)
-                if "group" in str(raw_value).lower():
-                    return True
-            except Exception:
-                pass
-
+        value = self._call_event_method(event, "get_message_type")
+        if value is not None and "group" in str(getattr(value, "value", value)).lower():
+            return True
         message_obj = getattr(event, "message_obj", None)
         for obj in (message_obj, event):
             for attr in ("type", "message_type"):
-                value = getattr(obj, attr, None)
-                raw_value = getattr(value, "value", value)
-                if "group" in str(raw_value).lower():
+                attr_val = getattr(obj, attr, None)
+                if "group" in str(getattr(attr_val, "value", attr_val)).lower():
                     return True
         return False
 
     def _get_event_group_id(self, event: AstrMessageEvent) -> str:
-        for method_name in ("get_group_id",):
-            method = getattr(event, method_name, None)
-            if callable(method):
-                try:
-                    value = method()
-                    if value:
-                        return str(value)
-                except Exception:
-                    pass
+        group_id = self._call_event_method(event, "get_group_id")
+        if group_id:
+            return str(group_id)
 
         message_obj = getattr(event, "message_obj", None)
-        for obj in (message_obj, event):
-            for attr in ("group_id", "group", "room_id", "channel_id"):
-                value = getattr(obj, attr, None)
-                if value:
-                    return str(value)
+        value = self._first_attr((message_obj, event), ("group_id", "group", "room_id", "channel_id"))
+        if value:
+            return str(value)
 
+        session_id = self._call_event_method(event, "get_session_id")
         if self._event_is_group_message(event):
-            for method_name in ("get_session_id",):
-                method = getattr(event, method_name, None)
-                if callable(method):
-                    try:
-                        value = str(method() or "").strip()
-                        if value:
-                            return value
-                    except Exception:
-                        pass
+            if str(session_id or "").strip():
+                return str(session_id).strip()
             for obj in (event, message_obj):
-                value = str(getattr(obj, "session_id", "") or "").strip()
-                if value:
-                    return value
+                candidate = str(getattr(obj, "session_id", "") or "").strip()
+                if candidate:
+                    return candidate
 
-        for method_name in ("get_session_id",):
-            method = getattr(event, method_name, None)
-            if callable(method):
-                try:
-                    value = method()
-                    group_id = self._extract_group_id_from_text(value)
-                    if group_id:
-                        return group_id
-                except Exception:
-                    pass
+        if session_id:
+            extracted = self._extract_group_id_from_text(session_id)
+            if extracted:
+                return extracted
 
         for obj in (event, message_obj):
             for attr in ("unified_msg_origin", "session_id", "session", "origin"):
-                group_id = self._extract_group_id_from_text(getattr(obj, attr, ""))
-                if group_id:
-                    return group_id
+                extracted = self._extract_group_id_from_text(getattr(obj, attr, ""))
+                if extracted:
+                    return extracted
         return ""
 
     def _extract_group_id_from_text(self, value: Any) -> str:
@@ -2236,13 +2186,16 @@ class OmniDrawPlugin(Star):
             return status
         return status
 
-    def _permission_denied_message(self, event: AstrMessageEvent) -> str:
-        status = self._access_status(event)
+    @staticmethod
+    def _permission_denied_message_for_status(status: Dict[str, Any]) -> str:
         if status.get("allowed", True):
             return ""
         if status.get("level") == "not_usable_user":
             return f"{MessageEmoji.WARNING} 当前仅允许可使用人员白名单内用户使用万象画卷。"
         return f"{MessageEmoji.WARNING} 你已被加入用户黑名单，无法使用万象画卷。"
+
+    def _permission_denied_message(self, event: AstrMessageEvent) -> str:
+        return self._permission_denied_message_for_status(self._access_status(event))
 
     def _daily_image_limit(self) -> int:
         if not getattr(self.plugin_config, "enable_daily_limit", False):
@@ -2273,12 +2226,39 @@ class OmniDrawPlugin(Star):
             "checkin_at": self._to_nonnegative_int(record.get("checkin_at", 0)),
         }
 
+    @staticmethod
+    def _format_quota_exceeded_message(
+        used: int,
+        base_limit: int,
+        bonus: int,
+        effective_limit: int,
+        requested_count: int,
+        remaining: int,
+    ) -> str:
+        limit_text = (
+            f"{effective_limit} 张（基础 {base_limit} + 签到 {bonus}）"
+            if bonus
+            else f"{effective_limit} 张"
+        )
+        return (
+            f"{MessageEmoji.WARNING} 今日生图额度不足：你已使用 {used}/{limit_text}，"
+            f"本次需要 {requested_count} 张，剩余 {remaining} 张。"
+        )
+
+    def _decrement_quota_reservation_locked(self, user_id: str, count: int) -> None:
+        current = self._to_nonnegative_int(self._quota_reservations.get(user_id, 0))
+        remaining = max(0, current - max(0, count))
+        if remaining:
+            self._quota_reservations[user_id] = remaining
+        else:
+            self._quota_reservations.pop(user_id, None)
+
     def _reserve_image_quota(self, event: AstrMessageEvent, requested_count: int) -> Tuple[str, int]:
         requested_count = max(1, self._to_nonnegative_int(requested_count, 1))
         with self._usage_lock:
             status = self._access_status(event, refresh=False)
             if not status.get("allowed", True):
-                return self._permission_denied_message(event), 0
+                return self._permission_denied_message_for_status(status), 0
             limit = self._daily_image_limit()
             if status.get("unlimited") or limit <= 0:
                 return "", 0
@@ -2292,12 +2272,10 @@ class OmniDrawPlugin(Star):
             reserved = self._to_nonnegative_int(self._quota_reservations.get(user_id, 0))
             if used + reserved + requested_count > effective_limit:
                 remaining = max(0, effective_limit - used - reserved)
-                limit_text = f"{effective_limit} 张"
-                if bonus:
-                    limit_text = f"{effective_limit} 张（基础 {limit} + 签到 {bonus}）"
                 return (
-                    f"{MessageEmoji.WARNING} 今日生图额度不足：你已使用 {used}/{limit_text}，"
-                    f"本次需要 {requested_count} 张，剩余 {remaining} 张。",
+                    self._format_quota_exceeded_message(
+                        used, limit, bonus, effective_limit, requested_count, remaining
+                    ),
                     0,
                 )
             self._quota_reservations[user_id] = reserved + requested_count
@@ -2308,12 +2286,7 @@ class OmniDrawPlugin(Star):
             return
         user_id = self._access_status(event, refresh=False).get("user_id") or self._get_event_user_id(event)
         with self._usage_lock:
-            current = self._to_nonnegative_int(self._quota_reservations.get(user_id, 0))
-            remaining = max(0, current - reserved_count)
-            if remaining:
-                self._quota_reservations[user_id] = remaining
-            else:
-                self._quota_reservations.pop(user_id, None)
+            self._decrement_quota_reservation_locked(user_id, reserved_count)
 
     def _finalize_image_quota(
         self,
@@ -2323,12 +2296,7 @@ class OmniDrawPlugin(Star):
     ) -> None:
         user_id = self._access_status(event, refresh=False).get("user_id") or self._get_event_user_id(event)
         with self._usage_lock:
-            current = self._to_nonnegative_int(self._quota_reservations.get(user_id, 0))
-            remaining = max(0, current - max(0, reserved_count))
-            if remaining:
-                self._quota_reservations[user_id] = remaining
-            else:
-                self._quota_reservations.pop(user_id, None)
+            self._decrement_quota_reservation_locked(user_id, reserved_count)
             self._record_generated_images_locked(event, actual_count)
 
     def _complete_image_quota(
@@ -2345,7 +2313,7 @@ class OmniDrawPlugin(Star):
     def _image_quota_error_message(self, event: AstrMessageEvent, requested_count: int = 1) -> str:
         quota = self._image_quota_state(event)
         if not quota.get("allowed", True):
-            return self._permission_denied_message(event)
+            return self._permission_denied_message_for_status(quota)
         if quota.get("unlimited") or quota.get("base_limit", 0) <= 0:
             return ""
 
@@ -2357,13 +2325,8 @@ class OmniDrawPlugin(Star):
         remaining = max(0, effective_limit - used - quota.get("reserved", 0))
         if requested_count <= remaining:
             return ""
-
-        limit_text = f"{effective_limit} 张"
-        if bonus:
-            limit_text = f"{effective_limit} 张（基础 {base_limit} + 签到 {bonus}）"
-        return (
-            f"{MessageEmoji.WARNING} 今日生图额度不足：你已使用 {used}/{limit_text}，"
-            f"本次需要 {requested_count} 张，剩余 {remaining} 张。"
+        return self._format_quota_exceeded_message(
+            used, base_limit, bonus, effective_limit, requested_count, remaining
         )
 
     def _record_generated_images(self, event: AstrMessageEvent, count: int = 1) -> None:
@@ -2399,9 +2362,6 @@ class OmniDrawPlugin(Star):
         stats["total"] = sum(self._to_nonnegative_int(item.get("count", 0)) for item in users.values())
         self._persist_usage_stats()
 
-    def _has_permission(self, event: AstrMessageEvent) -> bool:
-        return bool(self._access_status(event).get("allowed", True))
-
     def _get_event_text(self, event: AstrMessageEvent) -> str:
         text = getattr(event, "message_str", "") or getattr(getattr(event, "message_obj", None), "message_str", "")
         if text:
@@ -2435,16 +2395,77 @@ class OmniDrawPlugin(Star):
                 return (match.group(1) or "").strip()
         return fallback.strip()
 
-    def _create_image_component(self, image_url: str) -> Image:
+    @staticmethod
+    def _join_command_fallback(*parts: Any) -> str:
+        return " ".join(str(item) for item in parts if item).strip()
+
+    def _save_data_url_to_temp(self, image_url: str) -> Tuple[str, int]:
+        image_bytes, content_type = split_data_url(image_url)
+        save_dir = os.path.join(self.data_dir, "temp_images")
+        file_path = save_image_bytes(image_bytes, save_dir, image_url, "img", 0, content_type)
+        self._prune_cache_if_needed("temp_images", protected_paths=[file_path])
+        return file_path, len(image_bytes)
+
+    def _large_image_file_enabled(self) -> bool:
+        config = getattr(self, "plugin_config", None)
+        return bool(getattr(config, "send_large_image_as_file", True))
+
+    def _large_image_file_threshold_bytes(self) -> int:
+        config = getattr(self, "plugin_config", None)
+        raw_mb = getattr(config, "large_image_file_threshold_mb", None)
+        if raw_mb is None:
+            return MAX_INLINE_IMAGE_BYTES
+        try:
+            mb = int(float(raw_mb))
+        except (TypeError, ValueError):
+            mb = DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB
+        return max(1, mb) * 1024 * 1024
+
+    def _local_image_or_file_component(self, file_path: str, file_size: Optional[int] = None) -> Any:
+        abs_path = os.path.abspath(file_path)
+        if File is not None and self._large_image_file_enabled():
+            if file_size is None:
+                try:
+                    file_size = os.path.getsize(abs_path)
+                except OSError:
+                    file_size = 0
+            threshold_bytes = self._large_image_file_threshold_bytes()
+            if file_size > threshold_bytes:
+                size_mb = file_size / (1024 * 1024)
+                threshold_mb = threshold_bytes / (1024 * 1024)
+                logger.info(
+                    f"[OmniDraw] 图片体积较大 ({size_mb:.1f} MiB > "
+                    f"{threshold_mb:g} MiB)，自动改用原图文件发送（不压缩）。"
+                )
+                return File(name=os.path.basename(abs_path) or "image.png", file=abs_path)
+        return Image.fromFileSystem(abs_path)
+
+    def _build_image_file_component(self, image_url: str, saved_path: str = "") -> Optional[Any]:
+        if File is None:
+            return None
+        candidate_path = saved_path or (
+            image_url if image_url and not image_url.startswith(("http://", "https://", "data:")) else ""
+        )
+        if candidate_path:
+            abs_path = os.path.abspath(candidate_path)
+            return File(name=os.path.basename(abs_path) or "image.png", file=abs_path)
+        if image_url.startswith(("http://", "https://")):
+            parsed_name = os.path.basename(urlparse(image_url).path or "")
+            if not parsed_name or "." not in parsed_name:
+                parsed_name = f"image_{int(time.time() * 1000)}.png"
+            return File(name=parsed_name, url=image_url)
         if image_url.startswith("data:image"):
-            image_bytes, content_type = split_data_url(image_url)
-            save_dir = os.path.join(self.data_dir, "temp_images")
-            file_path = save_image_bytes(image_bytes, save_dir, image_url, "img", 0, content_type)
-            self._prune_cache_if_needed("temp_images", protected_paths=[file_path])
-            return Image.fromFileSystem(file_path)
+            file_path, _ = self._save_data_url_to_temp(image_url)
+            return File(name=os.path.basename(file_path) or "image.png", file=file_path)
+        return None
+
+    def _create_image_component(self, image_url: str) -> Any:
+        if image_url.startswith("data:image"):
+            file_path, byte_size = self._save_data_url_to_temp(image_url)
+            return self._local_image_or_file_component(file_path, file_size=byte_size)
         if image_url.startswith("http"):
             return Image.fromURL(image_url)
-        return Image.fromFileSystem(os.path.abspath(image_url))
+        return self._local_image_or_file_component(image_url)
 
     def _is_gif_result(self, result: Any) -> bool:
         image_url = self._get_image_result_url(result)
@@ -2518,10 +2539,13 @@ class OmniDrawPlugin(Star):
     async def _send_gif_result(
         self, event: AstrMessageEvent, result: Any,
         elapsed_seconds: Optional[float] = None, include_metadata: bool = False,
+        prune_cache: bool = False,
     ) -> None:
         leased_paths = []
         try:
             result = await self._materialize_gif_result(result, leased_paths=leased_paths)
+            if prune_cache:
+                self._prune_cache_if_needed("temp_images", protected_paths=leased_paths)
             path = self._get_image_result_url(result)
             components = self._build_image_success_components(result, elapsed_seconds, include_metadata)
             try:
@@ -2540,13 +2564,16 @@ class OmniDrawPlugin(Star):
         gif_requested: bool = False,
     ) -> Optional[Any]:
         if gif_requested or self._is_gif_result(result):
+            if callable(getattr(event, "send", None)):
+                await self._send_gif_result(
+                    event, result, elapsed_seconds, include_metadata=True, prune_cache=True
+                )
+                return None
             leased_paths = []
             try:
                 result = await self._materialize_gif_result(result, leased_paths=leased_paths)
                 self._prune_cache_if_needed("temp_images", protected_paths=leased_paths)
-                if callable(getattr(event, "send", None)):
-                    await self._send_gif_result(event, result, elapsed_seconds, include_metadata=True)
-                    return None
+                return event.chain_result(self._build_image_success_components(result, elapsed_seconds))
             finally:
                 self._release_cache_paths(leased_paths)
         return event.chain_result(self._build_image_success_components(result, elapsed_seconds))
@@ -2741,9 +2768,6 @@ class OmniDrawPlugin(Star):
         except Exception:
             formatted = raw_template
         return formatted.strip() or default
-
-    def _format_pending_message(self, template: str, default: str, **values: Any) -> str:
-        return self._format_reply_message(template, default, **values)
 
     def _preview_default_params(self, session: Any, chain_name: str, kwargs: Any) -> Dict[str, Any]:
         """生成前预演节点默认注入的档位；仅用于提示消息，失败不影响出图。"""
@@ -3116,6 +3140,35 @@ class OmniDrawPlugin(Star):
             "prompt": prompt,
         }
 
+    def _resolve_generation_raw_refs(self, event: Optional[AstrMessageEvent], refs: Any) -> List[str]:
+        if refs is not None:
+            return self._as_plugin_image_refs(refs)
+        if event is not None:
+            return self._get_event_images(event, include_at_avatars=True)
+        return []
+
+    async def _run_generation_batch(
+        self,
+        session: aiohttp.ClientSession,
+        tasks: List[Any],
+        safe_refs: List[str],
+        *,
+        gif_requested: bool,
+        leased_result_paths: List[str],
+    ) -> List[Any]:
+        leased_paths = self._lease_cache_paths(safe_refs)
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            if gif_requested:
+                results = await asyncio.gather(
+                    *(self._materialize_gif_result(result, session, leased_result_paths) for result in results),
+                    return_exceptions=True,
+                )
+                self._prune_cache_if_needed("temp_images", protected_paths=leased_result_paths)
+            return results
+        finally:
+            self._release_cache_paths(leased_paths)
+
     async def _run_text2img_generation(
         self,
         event: Optional[AstrMessageEvent],
@@ -3128,55 +3181,36 @@ class OmniDrawPlugin(Star):
         use_gif: bool = False,
         frame_count: int = 9,
         frame_duration_ms: int = 200,
-        camera: str = "",
     ) -> Dict[str, Any]:
         request_options = self._image_request_options(
             extra_params, aspect_ratio, size, use_gif, frame_count, frame_duration_ms,
         )
         gif_requested = is_gif_request(request_options)
-        leased_result_paths = []
+        leased_result_paths: List[str] = []
         try:
             async with aiohttp.ClientSession() as session:
-                raw_refs = (
-                    self._as_plugin_image_refs(refs)
-                    if refs is not None
-                    else (
-                        self._get_event_images(event, include_at_avatars=True)
-                        if event is not None
-                        else []
-                    )
-                )
-                # [patched] 文本生图不锁定人物外貌。
-                # 参考图在这里是素材，可能是一只猫、一栋楼、一件衣服，不一定是人物；
-                # 无条件锁定会要求"发色/瞳色/服装/体型与参考图一致"，对非人物主体是错位的。
-                # 需要锁定人物的是 generate_selfie——那条路径的画面里必定是角色本人。
-                # The still-image optimizer enforces a frozen moment, which would erase GIF motion.
+                raw_refs = self._resolve_generation_raw_refs(event, refs)
+                # [patched] 文本生图不锁定人物外貌；GIF 跳过静态副脑以免丢动作。
                 optimized_actions = (
                     [prompt] * count if gif_requested
                     else await self.prompt_optimizer.optimize(prompt, count, session=session)
                 )
                 optimized_actions = self._normalize_plugin_prompts(optimized_actions, prompt, count)
                 safe_refs = await self._process_and_save_images(raw_refs, session=session)
-                leased_paths = self._lease_cache_paths(safe_refs)
 
-                kwargs = {"user_refs": safe_refs} if safe_refs else {}
+                kwargs: Dict[str, Any] = {"user_refs": safe_refs} if safe_refs else {}
                 kwargs.update(request_options)
 
-                try:
-                    chain_manager = ChainManager(self.plugin_config, session)
-                    tasks = [
-                        chain_manager.run_chain_with_metadata("text2img", optimized_action, **kwargs)
-                        for optimized_action in optimized_actions
-                    ]
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
-                    if gif_requested:
-                        results = await asyncio.gather(
-                            *(self._materialize_gif_result(result, session, leased_result_paths) for result in results),
-                            return_exceptions=True,
-                        )
-                        self._prune_cache_if_needed("temp_images", protected_paths=leased_result_paths)
-                finally:
-                    self._release_cache_paths(leased_paths)
+                chain_manager = ChainManager(self.plugin_config, session)
+                tasks = [
+                    chain_manager.run_chain_with_metadata("text2img", optimized_action, **kwargs)
+                    for optimized_action in optimized_actions
+                ]
+                results = await self._run_generation_batch(
+                    session, tasks, safe_refs,
+                    gif_requested=gif_requested,
+                    leased_result_paths=leased_result_paths,
+                )
         except BaseException:
             self._release_cache_paths(leased_result_paths)
             raise
@@ -3210,30 +3244,15 @@ class OmniDrawPlugin(Star):
             extra_params, aspect_ratio, size, use_gif, frame_count, frame_duration_ms,
         )
         gif_requested = is_gif_request(request_options)
-        leased_result_paths = []
+        leased_result_paths: List[str] = []
         try:
             async with aiohttp.ClientSession() as session:
                 fallback_action = action or "看着镜头微笑"
-                raw_refs = (
-                    self._as_plugin_image_refs(refs)
-                    if refs is not None
-                    else (
-                        self._get_event_images(event, include_at_avatars=True)
-                        if event is not None
-                        else []
-                    )
-                )
+                raw_refs = self._resolve_generation_raw_refs(event, refs)
                 # [patched] 人设参考图与本次消息里的参考图合并，而不是互相替换
                 _persona_refs = list(self.plugin_config.persona_ref_images or [])
                 _extra_refs = list(raw_refs or [])
-                # 人设图在前、本次消息的图在后。两条来源都要一起截断：
-                # 只截合并分支的话，人设图本身超过上限时仍会在
-                # _process_and_save_images 里直接抛 ValueError，整次生图失败。
                 target_refs = (_persona_refs + _extra_refs)[:MAX_REFERENCE_IMAGES_PER_REQUEST]
-                # [patched] 有参考图时告知副脑，避免它另编人物长相
-                # [patched] 按"谁在持机"决定构图自由度：
-                #   明确让别人/他物持机 → 第三人称视角，放开全身；
-                #   其余（含"和朋友一起自拍"这类同框但自己举机）→ 自拍视角，受自拍物理限制。
                 _external_camera_hints = (
                     "帮我拍", "帮忙拍", "帮拍", "帮我照", "帮忙照",
                     "让他拍", "让她拍", "让人拍", "让别人拍", "让人帮", "找人拍",
@@ -3243,23 +3262,13 @@ class OmniDrawPlugin(Star):
                     "同伴帮", "同伴给", "同伴拍", "同事帮", "同事给", "同事拍",
                     "家人帮", "家人给", "家人拍",
                     "摄影师", "三脚架", "定时拍", "支架拍", "自拍杆架",
-                    # 全身类构图靠自拍拍不出来：镜头举在手臂长度上，拍不全也画不对。
-                    # 硬按自拍写，模型会把「举着手机」这个动作画成一条手臂伸进画面，
-                    # 结果多出一只手并和裙子穿模。见到这些词一律按支架/他人持机放开全身构图。
                     "全身", "从头到脚", "从头到鞋", "整身入镜", "全身照", "全身竖构图",
-                    # [patched] 第三人称 / 旁观视角：以前只认"谁帮我拍"，漏了"第三人称""别人视角"
-                    # 这类说法，结果被判成自拍，提示词强行要求举手机，出图必然变成自拍。
                     "第三人称", "第三视角", "第三人视角", "别人视角", "旁人视角",
                     "旁观视角", "客观视角", "别人拍", "别人拍的", "旁人拍",
                     "他拍", "被拍", "抓拍", "不是自拍", "不要自拍", "别自拍",
                     "非自拍", "不用自拍", "侧拍", "从侧面拍", "侧面视角",
                     "手机不在", "不在镜头里", "看不到拍摄者", "定时拍摄",
                 )
-                # 这里只做正向的"持机动作"匹配，不解析否定句。
-                # 例如"不要让朋友帮我拍"仍会命中"朋友帮"。中文否定叠加嵌套从句时
-                # 关键词无法正确切分，而误判的下场只是构图多了点自由度，不值得引入规则。
-                # 只收"持机动作"，不收"同框的人"（朋友/同伴/一起）——
-                # 否则"和朋友一起自拍"会被判成别人持机，反而放开成第三人视角。
                 _act_text = fallback_action or ""
 
                 # Q版形象分流：开启后用触发词切换参考图，未开启则始终使用默认参考图。
@@ -3278,11 +3287,7 @@ class OmniDrawPlugin(Star):
                             if item.strip()
                         ]
                     else:
-                        def _looks_like_chibi(_p):
-                            _stem = os.path.splitext(os.path.basename(str(_p)))[0].lower()
-                            return "chibi" in _stem or bool(re.search(r"(^|[-_.])q\d*$", _stem))
-
-                        _chibi_refs = [r for r in _persona_refs if _looks_like_chibi(r)]
+                        _chibi_refs = [r for r in _persona_refs if is_chibi_ref_path(r)]
                     if _chibi_refs:
                         if _want_chibi:
                             _persona_refs = list(_chibi_refs)
@@ -3293,9 +3298,6 @@ class OmniDrawPlugin(Star):
                             f"[OmniDraw] Q版形象：{'使用Q版' if _want_chibi else '使用默认'} -> "
                             f"{[os.path.basename(str(r)) for r in _persona_refs]}"
                         )
-                # 只要有"别人/他物持机"的信号，就放开全身构图；否则一律按自拍处理。
-                # [patched] 除画师写的 action 外，也看主人原话，避免 worker 改写时把
-                # 「别人视角」「第三人称」这类关键信息丢掉
                 _cam_text = _act_text + " " + (getattr(event, "message_str", "") or "")
                 _cam_flag = str(camera or "").strip().lower()
                 if _cam_flag in ("external", "third", "third_person", "thirdperson", "third_person_view", "他人", "别人", "他拍", "旁观"):
@@ -3303,7 +3305,6 @@ class OmniDrawPlugin(Star):
                 elif _cam_flag in ("selfie", "first", "first_person", "firstperson", "自己", "自拍"):
                     _has_external_camera = False
                 else:
-                    # 模型没表态时，才退回关键词兜底
                     _has_external_camera = any(h in _cam_text for h in _external_camera_hints)
                 _is_self_shot = not _has_external_camera
                 optimized_actions = [fallback_action] * count if gif_requested else await self.prompt_optimizer.optimize(
@@ -3313,42 +3314,31 @@ class OmniDrawPlugin(Star):
                 )
                 optimized_actions = self._normalize_plugin_prompts(optimized_actions, fallback_action, count)
                 safe_refs = await self._process_and_save_images(target_refs, session=session)
-                leased_paths = self._lease_cache_paths(safe_refs)
 
-                try:
-                    chain_to_use = "selfie" if self.plugin_config.chains.get("selfie") else "text2img"
-                    chain_manager = ChainManager(self.plugin_config, session)
-                    prompts = []
-                    tasks = []
-                    # safe_refs 是处理后的绝对路径。build_persona_prompt 会另外塞一个
-                    # persona_ref（只带人设首图），而 target_refs 的第一段本来就是人设图，
-                    # 首图已经在 user_refs 里了，留着 persona_ref 就是同一张图传两次。
-                    # 这里按规范化后的路径确认它确实存在才删，处理失败的极端情况仍保留兜底。
-                    _safe_ref_set = {os.path.abspath(str(ref)) for ref in safe_refs}
-                    for optimized_action in optimized_actions:
-                        final_prompt, kwargs = self.persona_manager.build_persona_prompt(optimized_action, chibi=_want_chibi)
-                        if safe_refs:
-                            kwargs["user_refs"] = safe_refs
-                            _persona_first = kwargs.get("persona_ref")
-                            if (
-                                _persona_first
-                                # URL 形态不参与本地路径比较（provider 侧自行处理）
-                                and not str(_persona_first).startswith(("http://", "https://"))
-                                and os.path.abspath(str(_persona_first)) in _safe_ref_set
-                            ):
-                                kwargs.pop("persona_ref", None)
-                        kwargs.update(request_options)
-                        prompts.append(final_prompt)
-                        tasks.append(chain_manager.run_chain_with_metadata(chain_to_use, final_prompt, **kwargs))
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
-                    if gif_requested:
-                        results = await asyncio.gather(
-                            *(self._materialize_gif_result(result, session, leased_result_paths) for result in results),
-                            return_exceptions=True,
-                        )
-                        self._prune_cache_if_needed("temp_images", protected_paths=leased_result_paths)
-                finally:
-                    self._release_cache_paths(leased_paths)
+                chain_to_use = "selfie" if self.plugin_config.chains.get("selfie") else "text2img"
+                chain_manager = ChainManager(self.plugin_config, session)
+                prompts = []
+                tasks = []
+                _safe_ref_set = {os.path.abspath(str(ref)) for ref in safe_refs}
+                for optimized_action in optimized_actions:
+                    final_prompt, kwargs = self.persona_manager.build_persona_prompt(optimized_action, chibi=_want_chibi)
+                    if safe_refs:
+                        kwargs["user_refs"] = safe_refs
+                        _persona_first = kwargs.get("persona_ref")
+                        if (
+                            _persona_first
+                            and not str(_persona_first).startswith(("http://", "https://"))
+                            and os.path.abspath(str(_persona_first)) in _safe_ref_set
+                        ):
+                            kwargs.pop("persona_ref", None)
+                    kwargs.update(request_options)
+                    prompts.append(final_prompt)
+                    tasks.append(chain_manager.run_chain_with_metadata(chain_to_use, final_prompt, **kwargs))
+                results = await self._run_generation_batch(
+                    session, tasks, safe_refs,
+                    gif_requested=gif_requested,
+                    leased_result_paths=leased_result_paths,
+                )
         except BaseException:
             self._release_cache_paths(leased_result_paths)
             raise
@@ -3478,16 +3468,9 @@ class OmniDrawPlugin(Star):
                 return response
 
             if event is not None and record_usage:
-                if reserved_count:
-                    self._finalize_image_quota(event, reserved_count, len(valid_results))
-                else:
-                    self._record_generated_images(event, len(valid_results))
+                self._complete_image_quota(event, reserved_count, len(valid_results))
             return response
-        except asyncio.CancelledError:
-            if event is not None and record_usage and reserved_count:
-                self._release_image_quota(event, reserved_count)
-            raise
-        except Exception:
+        except BaseException:
             if event is not None and record_usage and reserved_count:
                 self._release_image_quota(event, reserved_count)
             raise
@@ -3509,9 +3492,35 @@ class OmniDrawPlugin(Star):
             if self._is_gif_result(result):
                 await self._send_gif_result(event, result, elapsed_seconds, include_metadata)
             else:
-                await event.send(event.chain_result(
-                    self._build_image_success_components(result, elapsed_seconds, include_metadata=include_metadata)
-                ))
+                components = self._build_image_success_components(
+                    result, elapsed_seconds, include_metadata=include_metadata
+                )
+                try:
+                    await event.send(event.chain_result(components))
+                except Exception as exc:
+                    if (
+                        File is None
+                        or not self._large_image_file_enabled()
+                        or any(isinstance(comp, File) for comp in components)
+                    ):
+                        raise
+                    saved_path = ""
+                    for comp in components:
+                        candidate = getattr(comp, "path", "")
+                        if candidate:
+                            saved_path = candidate
+                            break
+                    file_comp = self._build_image_file_component(
+                        self._get_image_result_url(result), saved_path=saved_path
+                    )
+                    if file_comp is None:
+                        raise
+                    logger.warning(f"[OmniDraw] 图片消息发送失败 ({exc})，尝试以原图文件发送（不压缩）。")
+                    fallback_components = [
+                        comp for comp in components if isinstance(comp, Plain)
+                    ]
+                    fallback_components.append(file_comp)
+                    await event.send(event.chain_result(fallback_components))
             sent += 1
             await asyncio.sleep(0.5)
         return sent
@@ -3562,8 +3571,8 @@ class OmniDrawPlugin(Star):
         if permission_error:
             yield event.plain_result(permission_error)
             return
-        fallback = " ".join(str(item) for item in [p1, p2, p3, p4, p5] if item).strip()
-        selector = self._extract_command_message_any(event, PRESET_VIEW_COMMANDS + PRESET_LIST_COMMANDS, fallback)
+        fallback = self._join_command_fallback(p1, p2, p3, p4, p5)
+        selector = self._extract_command_message_any(event, PRESET_LIST_COMMANDS, fallback)
         yield event.plain_result(self._build_preset_view_message(selector))
 
     @filter.command("极速宏", prefix_optional=True)
@@ -3592,7 +3601,7 @@ class OmniDrawPlugin(Star):
         p9: str = "",
         p10: str = "",
     ) -> AsyncGenerator[Any, None]:
-        fallback = " ".join(str(item) for item in [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10] if item).strip()
+        fallback = self._join_command_fallback(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10)
         payload = self._extract_command_message_any(event, PRESET_ADD_COMMANDS, fallback)
         preset_name, preset_prompt = self._parse_preset_add_payload(payload)
         name_error = self._validate_preset_name(preset_name)
@@ -3619,7 +3628,7 @@ class OmniDrawPlugin(Star):
         p4: str = "",
         p5: str = "",
     ) -> AsyncGenerator[Any, None]:
-        fallback = " ".join(str(item) for item in [p1, p2, p3, p4, p5] if item).strip()
+        fallback = self._join_command_fallback(p1, p2, p3, p4, p5)
         selector = self._extract_command_message_any(event, PRESET_DELETE_COMMANDS, fallback)
         if not selector:
             yield event.plain_result(f"{MessageEmoji.WARNING} 缺少预设名。\n用法: /删除预设 [预设名]")
@@ -3731,7 +3740,7 @@ class OmniDrawPlugin(Star):
             yield event.plain_result(permission_error)
             return
 
-        fallback = " ".join(str(item) for item in [p1, p2, p3, p4, p5] if item).strip()
+        fallback = self._join_command_fallback(p1, p2, p3, p4, p5)
         selector = self._extract_command_message(event, "切换人设", fallback)
         if not selector:
             yield event.plain_result(f"{MessageEmoji.WARNING} 缺少人设。用法: /切换人设 [序号/ID/名称]\n可先发送 /人设 查看列表。")
@@ -3806,6 +3815,58 @@ class OmniDrawPlugin(Star):
         message = await self._run_config_operation(self._switch_model_config, chain_key, target, model_idx)
         yield event.plain_result(message)
 
+    async def _run_command_image_chain(
+        self,
+        event: AstrMessageEvent,
+        session: aiohttp.ClientSession,
+        *,
+        chain_name: str,
+        prompt: str,
+        request_kwargs: Dict[str, Any],
+        safe_refs: List[str],
+        pending_template: str,
+        pending_default: str,
+        command: str,
+        user_param_count: int,
+        verbose_prompt_label: str,
+        extra_verbose_lines: Optional[List[str]] = None,
+        extra_format_values: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator[Tuple[str, Any], None]:
+        """Yields ('pending', result) if pending wasn't sent directly, then ('result', ChainRunResult)."""
+        default_params = self._preview_default_params(session, chain_name, request_kwargs)
+        param_count = user_param_count + len(default_params)
+        leased_paths = self._lease_cache_paths(safe_refs)
+
+        format_values: Dict[str, Any] = {
+            "command": command,
+            "prompt": prompt,
+            "ref_count": len(safe_refs),
+            "param_count": param_count,
+            "user_param_count": user_param_count,
+            "default_param_count": len(default_params),
+            "persona_name": self.plugin_config.persona_name,
+        }
+        if extra_format_values:
+            format_values.update(extra_format_values)
+
+        msg = self._format_reply_message(pending_template, pending_default, **format_values)
+        if self.plugin_config.verbose_report:
+            lines = [f"\n{verbose_prompt_label}: {prompt}", self._format_param_count_line(param_count, default_params)]
+            if extra_verbose_lines:
+                lines.extend(extra_verbose_lines)
+            lines.append(f"🖼️ 实际参考图：{len(safe_refs)} 张")
+            msg += "\n".join(lines)
+        pending_result = await self._send_plain_message(event, msg)
+        if pending_result is not None:
+            yield ("pending", pending_result)
+
+        try:
+            chain_manager = ChainManager(self.plugin_config, session)
+            result = await chain_manager.run_chain_with_metadata(chain_name, prompt, **request_kwargs)
+        finally:
+            self._release_cache_paths(leased_paths)
+        yield ("result", result)
+
     @filter.event_message_type(EventMessageType.ALL, priority=5)
     async def on_message_preset(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
         text = self._get_event_text(event)
@@ -3844,6 +3905,7 @@ class OmniDrawPlugin(Star):
 
         try:
             started_at = time.perf_counter()
+            result = None
             async with aiohttp.ClientSession() as session:
                 raw_refs = self._get_event_images(event, include_at_avatars=True, at_after_command=cmd_name)
                 preset_prompt = self.plugin_config.presets[cmd_name]
@@ -3853,38 +3915,27 @@ class OmniDrawPlugin(Star):
                 kwargs.update(extra_kwargs)
                 kwargs = self._sanitize_generation_kwargs(kwargs)
                 prompt = self._build_preset_generation_prompt(base_prompt, extra_prompt)
-                default_params = self._preview_default_params(session, "text2img", kwargs)
                 user_param_count = len(kwargs)
-                param_count = user_param_count + len(default_params)
                 if safe_refs:
                     kwargs["user_refs"] = safe_refs
-                leased_paths = self._lease_cache_paths(safe_refs)
 
-                msg = self._format_pending_message(
-                    self.plugin_config.draw_pending_message,
-                    DEFAULT_DRAW_PENDING_MESSAGE,
-                    command=cmd_name,
+                async for kind, item in self._run_command_image_chain(
+                    event, session,
+                    chain_name="text2img",
                     prompt=prompt,
-                    ref_count=len(safe_refs),
-                    param_count=param_count,
+                    request_kwargs=kwargs,
+                    safe_refs=safe_refs,
+                    pending_template=self.plugin_config.draw_pending_message,
+                    pending_default=DEFAULT_DRAW_PENDING_MESSAGE,
+                    command=cmd_name,
                     user_param_count=user_param_count,
-                    default_param_count=len(default_params),
-                    persona_name=self.plugin_config.persona_name,
-                )
-                if self.plugin_config.verbose_report:
-                    msg += f"\n📝 宏对应提示词: {prompt}\n{self._format_param_count_line(param_count, default_params)}"
-                    if extra_prompt:
-                        msg += f"\n➕ 追加规则：{extra_prompt}"
-                    msg += f"\n🖼️ 实际参考图：{len(safe_refs)} 张"
-                pending_result = await self._send_plain_message(event, msg)
-                if pending_result is not None:
-                    yield pending_result
-
-                try:
-                    chain_manager = ChainManager(self.plugin_config, session)
-                    result = await chain_manager.run_chain_with_metadata("text2img", prompt, **kwargs)
-                finally:
-                    self._release_cache_paths(leased_paths)
+                    verbose_prompt_label="📝 宏对应提示词",
+                    extra_verbose_lines=[f"➕ 追加规则：{extra_prompt}"] if extra_prompt else None,
+                ):
+                    if kind == "pending":
+                        yield item
+                    else:
+                        result = item
             delivery = await self._command_image_delivery(
                 event, result, time.perf_counter() - started_at, is_gif_request(kwargs),
             )
@@ -3919,7 +3970,7 @@ class OmniDrawPlugin(Star):
         p9: str = "",
         p10: str = "",
     ) -> AsyncGenerator[Any, None]:
-        fallback = " ".join(str(item) for item in [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10] if item).strip()
+        fallback = self._join_command_fallback(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10)
         async for result in self._run_draw_command(event, "画", fallback):
             yield result
 
@@ -3942,7 +3993,7 @@ class OmniDrawPlugin(Star):
         # A previously configured /gif macro keeps precedence and is not run twice.
         if self._find_preset_name("gif"):
             return
-        fallback = " ".join(str(item) for item in [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10] if item).strip()
+        fallback = self._join_command_fallback(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10)
         async for result in self._run_draw_command(event, "gif", fallback, use_gif=True):
             yield result
 
@@ -3967,6 +4018,7 @@ class OmniDrawPlugin(Star):
 
         try:
             started_at = time.perf_counter()
+            result = None
             async with aiohttp.ClientSession() as session:
                 safe_refs = await self._process_and_save_images(raw_refs, session=session)
                 prompt, kwargs = self.cmd_parser.parse(message)
@@ -3978,45 +4030,33 @@ class OmniDrawPlugin(Star):
                         "根据参考图生成连贯的 GIF 动图，保持主体一致并呈现自然动作。"
                         if is_gif_request(kwargs) else "根据参考图生成一张自然、清晰、符合原图语义的图片。"
                     )
-                default_params = self._preview_default_params(session, "text2img", kwargs)
                 user_param_count = len(kwargs)
-                param_count = user_param_count + len(default_params)
                 if safe_refs:
                     kwargs["user_refs"] = safe_refs
-                leased_paths = self._lease_cache_paths(safe_refs)
 
-                msg = self._format_pending_message(
-                    self.plugin_config.draw_pending_message,
-                    DEFAULT_DRAW_PENDING_MESSAGE,
-                    command=command,
+                async for kind, item in self._run_command_image_chain(
+                    event, session,
+                    chain_name="text2img",
                     prompt=prompt,
-                    ref_count=len(safe_refs),
-                    param_count=param_count,
+                    request_kwargs=kwargs,
+                    safe_refs=safe_refs,
+                    pending_template=self.plugin_config.draw_pending_message,
+                    pending_default=DEFAULT_DRAW_PENDING_MESSAGE,
+                    command=command,
                     user_param_count=user_param_count,
-                    default_param_count=len(default_params),
-                    persona_name=self.plugin_config.persona_name,
-                )
-                if self.plugin_config.verbose_report:
-                    msg += f"\n📝 最终提示词: {prompt}\n{self._format_param_count_line(param_count, default_params)}\n🖼️ 实际参考图：{len(safe_refs)} 张"
-                pending_result = await self._send_plain_message(event, msg)
-                if pending_result is not None:
-                    yield pending_result
-
-                try:
-                    chain_manager = ChainManager(self.plugin_config, session)
-                    result = await chain_manager.run_chain_with_metadata("text2img", prompt, **kwargs)
-                finally:
-                    self._release_cache_paths(leased_paths)
+                    verbose_prompt_label="📝 最终提示词",
+                ):
+                    if kind == "pending":
+                        yield item
+                    else:
+                        result = item
             delivery = await self._command_image_delivery(
                 event, result, time.perf_counter() - started_at, is_gif_request(kwargs),
             )
             self._complete_image_quota(event, reserved_count, 1)
             if delivery is not None:
                 yield delivery
-        except asyncio.CancelledError:
-            self._release_image_quota(event, reserved_count)
-            raise
-        except Exception:
+        except BaseException:
             self._release_image_quota(event, reserved_count)
             raise
 
@@ -4045,13 +4085,14 @@ class OmniDrawPlugin(Star):
             yield event.plain_result(quota_error)
             return
 
-        fallback = " ".join(str(item) for item in [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10] if item).strip()
+        fallback = self._join_command_fallback(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10)
         message = self._extract_command_message(event, "自拍", fallback)
         try:
             user_input, kwargs = self.cmd_parser.parse(message)
             kwargs = self._sanitize_generation_kwargs(kwargs)
             user_input = user_input or "看着镜头微笑"
             started_at = time.perf_counter()
+            result = None
             async with aiohttp.ClientSession() as session:
                 optimized_actions = (
                     [user_input] if is_gif_request(kwargs)
@@ -4069,45 +4110,32 @@ class OmniDrawPlugin(Star):
                     extra_kwargs["user_refs"] = safe_refs
                     if not raw_refs:
                         extra_kwargs.pop("persona_ref", None)
-                leased_paths = self._lease_cache_paths(safe_refs)
 
                 chain_to_use = "selfie" if self.plugin_config.chains.get("selfie") else "text2img"
-                default_params = self._preview_default_params(session, chain_to_use, extra_kwargs)
-                user_param_count = len(kwargs)
-                param_count = user_param_count + len(default_params)
-                msg = self._format_pending_message(
-                    self.plugin_config.selfie_pending_message,
-                    DEFAULT_SELFIE_PENDING_MESSAGE,
-                    command="自拍",
+                async for kind, item in self._run_command_image_chain(
+                    event, session,
+                    chain_name=chain_to_use,
                     prompt=final_prompt,
-                    user_input=user_input,
-                    ref_count=len(safe_refs),
-                    param_count=param_count,
-                    user_param_count=user_param_count,
-                    default_param_count=len(default_params),
-                    persona_name=self.plugin_config.persona_name,
-                )
-                if self.plugin_config.verbose_report:
-                    msg += f"\n📝 构建提示词: {final_prompt}\n{self._format_param_count_line(param_count, default_params)}\n🖼️ 实际参考图：{len(safe_refs)} 张"
-                pending_result = await self._send_plain_message(event, msg)
-                if pending_result is not None:
-                    yield pending_result
-
-                try:
-                    chain_manager = ChainManager(self.plugin_config, session)
-                    result = await chain_manager.run_chain_with_metadata(chain_to_use, final_prompt, **extra_kwargs)
-                finally:
-                    self._release_cache_paths(leased_paths)
+                    request_kwargs=extra_kwargs,
+                    safe_refs=safe_refs,
+                    pending_template=self.plugin_config.selfie_pending_message,
+                    pending_default=DEFAULT_SELFIE_PENDING_MESSAGE,
+                    command="自拍",
+                    user_param_count=len(kwargs),
+                    verbose_prompt_label="📝 构建提示词",
+                    extra_format_values={"user_input": user_input},
+                ):
+                    if kind == "pending":
+                        yield item
+                    else:
+                        result = item
             delivery = await self._command_image_delivery(
                 event, result, time.perf_counter() - started_at, is_gif_request(kwargs),
             )
             self._complete_image_quota(event, reserved_count, 1)
             if delivery is not None:
                 yield delivery
-        except asyncio.CancelledError:
-            self._release_image_quota(event, reserved_count)
-            raise
-        except Exception:
+        except BaseException:
             self._release_image_quota(event, reserved_count)
             raise
 
@@ -4132,21 +4160,14 @@ class OmniDrawPlugin(Star):
             yield event.plain_result(permission_error)
             return
 
-        fallback = " ".join(str(item) for item in [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10] if item).strip()
+        fallback = self._join_command_fallback(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10)
         message = self._extract_command_message(event, "视频", fallback)
         raw_refs = self._get_event_images(event)
         if not message and not raw_refs:
             yield event.plain_result(f"{MessageEmoji.WARNING} 请输入视频提示词或附带参考图。")
             return
 
-        safe_refs = []
-        if raw_refs:
-            needs_session = any(str(ref).startswith("http") for ref in raw_refs)
-            if needs_session:
-                async with aiohttp.ClientSession() as session:
-                    safe_refs = await self._process_and_save_images(raw_refs, session=session)
-            else:
-                safe_refs = await self._process_and_save_images(raw_refs)
+        safe_refs = await self._process_and_save_images(raw_refs)
         prompt, kwargs = self.cmd_parser.parse(message)
         kwargs = self._sanitize_generation_kwargs(kwargs)
         if not prompt and safe_refs:
@@ -4167,6 +4188,105 @@ class OmniDrawPlugin(Star):
             )
         except RuntimeError as exc:
             yield event.plain_result(f"{MessageEmoji.WARNING} {exc}")
+
+    async def _execute_image_tool(
+        self,
+        event: AstrMessageEvent,
+        *,
+        is_selfie: bool,
+        text_prompt: str,
+        count: int,
+        aspect_ratio: str,
+        size: str,
+        extra_params: str,
+        return_result: bool,
+        refs: str,
+        use_gif: bool,
+        frame_count: int,
+        frame_duration_ms: int,
+        camera: str = "",
+    ) -> str:
+        mode_name = "selfie" if is_selfie else "text2img"
+        log_label = "LLM 自拍工具失败" if is_selfie else "LLM 画图工具失败"
+        want_return = self._plugin_bool(return_result, default=False)
+        event = self._unwrap_tool_event(event)
+        permission_error = self._permission_denied_message(event)
+        if permission_error:
+            if want_return:
+                return json.dumps(
+                    {"success": False, "message": permission_error, "images": [], "mode": mode_name},
+                    ensure_ascii=False,
+                )
+            return permission_error
+
+        reserved_count = 0
+        generation: Dict[str, Any] = {}
+        try:
+            if want_return:
+                explicit_refs = bool(str(refs or "").strip())
+                plugin_kwargs: Dict[str, Any] = {
+                    "prompt": text_prompt,
+                    "count": count,
+                    "aspect_ratio": aspect_ratio,
+                    "size": size,
+                    "extra_params": extra_params,
+                    "refs": refs if explicit_refs else self._get_event_images(event),
+                    "event": event,
+                    "record_usage": True,
+                    "allow_local_refs": not explicit_refs,
+                    "use_gif": use_gif,
+                    "frame_count": frame_count,
+                    "frame_duration_ms": frame_duration_ms,
+                }
+                if is_selfie:
+                    plugin_kwargs["mode"] = "selfie"
+                result = await self.generate_images_for_plugin(**plugin_kwargs)
+                return json.dumps(result, ensure_ascii=False)
+
+            count = self._normalize_count(count)
+            quota_error, reserved_count = self._reserve_image_quota(event, count)
+            if quota_error:
+                return quota_error
+            if is_selfie:
+                generation = await self._run_selfie_generation(
+                    event, text_prompt, count,
+                    aspect_ratio=aspect_ratio, size=size, extra_params=extra_params,
+                    use_gif=use_gif, frame_count=frame_count, frame_duration_ms=frame_duration_ms,
+                    camera=camera,
+                )
+            else:
+                generation = await self._run_text2img_generation(
+                    event, text_prompt, count,
+                    aspect_ratio=aspect_ratio, size=size, extra_params=extra_params,
+                    use_gif=use_gif, frame_count=frame_count, frame_duration_ms=frame_duration_ms,
+                )
+            valid_results = [result for result in generation["results"] if self._get_image_result_url(result)]
+            if not valid_results:
+                raise RuntimeError(self._generation_failure_message(generation))
+            sent = await self._send_generated_images(event, valid_results)
+            self._complete_image_quota(event, reserved_count, sent)
+            return (
+                f"系统提示：已成功生成并下发了 {sent} 张图。"
+                if is_selfie
+                else f"系统提示：已成功下发 {sent} 张图。"
+            )
+        except asyncio.CancelledError:
+            self._release_image_quota(event, reserved_count)
+            raise
+        except Exception as exc:
+            self._release_image_quota(event, reserved_count)
+            logger.error(f"[OmniDraw] {log_label}: {exc}", exc_info=True)
+            if want_return:
+                return json.dumps({
+                    "success": False,
+                    "message": f"画图失败 ({self._safe_plugin_error_message(exc)})。",
+                    "images": [],
+                    "mode": mode_name,
+                }, ensure_ascii=False)
+            return f"系统提示：画图失败 ({self._safe_plugin_error_message(exc)})。"
+        finally:
+            if generation.get("leased_result_paths"):
+                self._release_cache_paths(generation["leased_result_paths"])
 
     @llm_tool(name="generate_selfie")
     async def tool_generate_selfie(
@@ -4205,74 +4325,22 @@ class OmniDrawPlugin(Star):
             frame_count (int): use_gif=true 时的帧数，2 至 16，默认 9；count 是 GIF 文件数量而非帧数。
             frame_duration_ms (int): use_gif=true 时每帧间隔毫秒，20 至 2000，默认 200。模型按 10ms 取整。
         """
-        action = str(action or "").strip() or str(prompt or "").strip()
-        event = self._unwrap_tool_event(event)
-        permission_error = self._permission_denied_message(event)
-        if permission_error:
-            if self._plugin_bool(return_result, default=False):
-                return json.dumps({"success": False, "message": permission_error, "images": [], "mode": "selfie"}, ensure_ascii=False)
-            return permission_error
-
-        reserved_count = 0
-        generation = {}
-        try:
-            if self._plugin_bool(return_result, default=False):
-                explicit_refs = bool(str(refs or "").strip())
-                result = await self.generate_images_for_plugin(
-                    prompt=action,
-                    count=count,
-                    aspect_ratio=aspect_ratio,
-                    size=size,
-                    extra_params=extra_params,
-                    refs=refs if explicit_refs else self._get_event_images(event),
-                    mode="selfie",
-                    event=event,
-                    record_usage=True,
-                    allow_local_refs=not explicit_refs,
-                    use_gif=use_gif,
-                    frame_count=frame_count,
-                    frame_duration_ms=frame_duration_ms,
-                )
-                return json.dumps(result, ensure_ascii=False)
-            count = self._normalize_count(count)
-            quota_error, reserved_count = self._reserve_image_quota(event, count)
-            if quota_error:
-                return quota_error
-            generation = await self._run_selfie_generation(
-                event,
-                action,
-                count,
-                aspect_ratio=aspect_ratio,
-                size=size,
-                extra_params=extra_params,
-                use_gif=use_gif,
-                frame_count=frame_count,
-                frame_duration_ms=frame_duration_ms,
-                camera=camera,
-            )
-            valid_results = [result for result in generation["results"] if self._get_image_result_url(result)]
-            if not valid_results:
-                raise RuntimeError(self._generation_failure_message(generation))
-            sent = await self._send_generated_images(event, valid_results)
-            self._complete_image_quota(event, reserved_count, sent)
-            return f"系统提示：已成功生成并下发了 {sent} 张图。"
-        except asyncio.CancelledError:
-            self._release_image_quota(event, reserved_count)
-            raise
-        except Exception as exc:
-            self._release_image_quota(event, reserved_count)
-            logger.error(f"[OmniDraw] LLM 自拍工具失败: {exc}", exc_info=True)
-            if self._plugin_bool(return_result, default=False):
-                return json.dumps({
-                    "success": False,
-                    "message": f"画图失败 ({self._safe_plugin_error_message(exc)})。",
-                    "images": [],
-                    "mode": "selfie",
-                }, ensure_ascii=False)
-            return f"系统提示：画图失败 ({self._safe_plugin_error_message(exc)})。"
-        finally:
-            if generation.get("leased_result_paths"):
-                self._release_cache_paths(generation["leased_result_paths"])
+        resolved_action = str(action or "").strip() or str(prompt or "").strip()
+        return await self._execute_image_tool(
+            event,
+            is_selfie=True,
+            text_prompt=resolved_action,
+            count=count,
+            aspect_ratio=aspect_ratio,
+            size=size,
+            extra_params=extra_params,
+            return_result=return_result,
+            refs=refs,
+            use_gif=use_gif,
+            frame_count=frame_count,
+            frame_duration_ms=frame_duration_ms,
+            camera=camera,
+        )
 
     @llm_tool(name="generate_image")
     async def tool_generate_image(
@@ -4309,72 +4377,21 @@ class OmniDrawPlugin(Star):
             frame_count (int): use_gif=true 时的帧数，2 至 16，默认 9；count 是 GIF 文件数量而非帧数。
             frame_duration_ms (int): use_gif=true 时每帧间隔毫秒，20 至 2000，默认 200。模型按 10ms 取整。
         """
-        prompt = str(prompt or "").strip() or str(action or "").strip()
-        event = self._unwrap_tool_event(event)
-        permission_error = self._permission_denied_message(event)
-        if permission_error:
-            if self._plugin_bool(return_result, default=False):
-                return json.dumps({"success": False, "message": permission_error, "images": [], "mode": "text2img"}, ensure_ascii=False)
-            return permission_error
-
-        reserved_count = 0
-        generation = {}
-        try:
-            if self._plugin_bool(return_result, default=False):
-                explicit_refs = bool(str(refs or "").strip())
-                result = await self.generate_images_for_plugin(
-                    prompt=prompt,
-                    count=count,
-                    aspect_ratio=aspect_ratio,
-                    size=size,
-                    extra_params=extra_params,
-                    refs=refs if explicit_refs else self._get_event_images(event),
-                    event=event,
-                    record_usage=True,
-                    allow_local_refs=not explicit_refs,
-                    use_gif=use_gif,
-                    frame_count=frame_count,
-                    frame_duration_ms=frame_duration_ms,
-                )
-                return json.dumps(result, ensure_ascii=False)
-            count = self._normalize_count(count)
-            quota_error, reserved_count = self._reserve_image_quota(event, count)
-            if quota_error:
-                return quota_error
-            generation = await self._run_text2img_generation(
-                event,
-                prompt,
-                count,
-                aspect_ratio=aspect_ratio,
-                size=size,
-                extra_params=extra_params,
-                use_gif=use_gif,
-                frame_count=frame_count,
-                frame_duration_ms=frame_duration_ms,
-            )
-            valid_results = [result for result in generation["results"] if self._get_image_result_url(result)]
-            if not valid_results:
-                raise RuntimeError(self._generation_failure_message(generation))
-            sent = await self._send_generated_images(event, valid_results)
-            self._complete_image_quota(event, reserved_count, sent)
-            return f"系统提示：已成功下发 {sent} 张图。"
-        except asyncio.CancelledError:
-            self._release_image_quota(event, reserved_count)
-            raise
-        except Exception as exc:
-            self._release_image_quota(event, reserved_count)
-            logger.error(f"[OmniDraw] LLM 画图工具失败: {exc}", exc_info=True)
-            if self._plugin_bool(return_result, default=False):
-                return json.dumps({
-                    "success": False,
-                    "message": f"画图失败 ({self._safe_plugin_error_message(exc)})。",
-                    "images": [],
-                    "mode": "text2img",
-                }, ensure_ascii=False)
-            return f"系统提示：画图失败 ({self._safe_plugin_error_message(exc)})。"
-        finally:
-            if generation.get("leased_result_paths"):
-                self._release_cache_paths(generation["leased_result_paths"])
+        resolved_prompt = str(prompt or "").strip() or str(action or "").strip()
+        return await self._execute_image_tool(
+            event,
+            is_selfie=False,
+            text_prompt=resolved_prompt,
+            count=count,
+            aspect_ratio=aspect_ratio,
+            size=size,
+            extra_params=extra_params,
+            return_result=return_result,
+            refs=refs,
+            use_gif=use_gif,
+            frame_count=frame_count,
+            frame_duration_ms=frame_duration_ms,
+        )
 
     @llm_tool(name="generate_video")
     async def tool_generate_video(
@@ -4401,15 +4418,7 @@ class OmniDrawPlugin(Star):
 
         try:
             count = self._normalize_count(count)
-            raw_refs = self._get_event_images(event)
-            safe_refs = []
-            if raw_refs:
-                needs_session = any(str(ref).startswith("http") for ref in raw_refs)
-                if needs_session:
-                    async with aiohttp.ClientSession() as session:
-                        safe_refs = await self._process_and_save_images(raw_refs, session=session)
-                else:
-                    safe_refs = await self._process_and_save_images(raw_refs)
+            safe_refs = await self._process_and_save_images(self._get_event_images(event))
             kwargs = self._parse_extra_params(extra_params)
             if aspect_ratio:
                 kwargs["aspect_ratio"] = aspect_ratio

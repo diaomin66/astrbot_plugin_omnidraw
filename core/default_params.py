@@ -11,6 +11,7 @@ from .parser import CommandParser
 
 # 只在分隔符后面紧跟 --key 时切分，避免把参数值内部的普通逗号一起切断。
 _DEFAULT_PARAM_SPLIT_RE = re.compile(r"\s*[,，;；\n]+\s*(?=--[a-zA-Z0-9_-]+)")
+_DEFAULT_COMMAND_PARSER = CommandParser()
 
 
 def parse_default_params(text: str) -> Dict[str, Any]:
@@ -22,7 +23,6 @@ def parse_default_params(text: str) -> Dict[str, Any]:
     raw = str(text or "").strip()
     if not raw:
         return {}
-    parser = CommandParser()
     parsed: Dict[str, Any] = {}
     for chunk in _DEFAULT_PARAM_SPLIT_RE.split(raw):
         chunk = chunk.strip()
@@ -30,7 +30,7 @@ def parse_default_params(text: str) -> Dict[str, Any]:
             continue
         if not chunk.startswith("--"):
             chunk = "--" + chunk
-        _, kwargs = parser.parse(chunk)
+        _, kwargs = _DEFAULT_COMMAND_PARSER.parse(chunk)
         for key, value in kwargs.items():
             parsed[str(key)] = value
     return parsed

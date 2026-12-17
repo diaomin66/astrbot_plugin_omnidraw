@@ -2,9 +2,18 @@
 AstrBot 万象画卷插件 v3.0 - 单一人设 Prompt 构造服务
 """
 import os
+import re
 from typing import Tuple, Dict, Any
 from astrbot.api import logger
 from ..models import PluginConfig
+
+_CHIBI_FILENAME_RE = re.compile(r"(^|[-_.])q\d*$")
+
+
+def is_chibi_ref_path(path: Any) -> bool:
+    stem = os.path.splitext(os.path.basename(str(path)))[0].lower()
+    return "chibi" in stem or bool(_CHIBI_FILENAME_RE.search(stem))
+
 
 class PersonaManager:
     def __init__(self, config: PluginConfig):
@@ -18,8 +27,6 @@ class PersonaManager:
             _chibi_base = str(getattr(self.config, "chibi_base_prompt", "") or "").strip()
             if _chibi_base:
                 persona_base_part = _chibi_base
-        
-        if chibi:
             _chibi_extra = str(getattr(self.config, "chibi_prompt", "") or "").strip()
             action_prompt_part = (
                 action_prompt_part
@@ -32,21 +39,20 @@ class PersonaManager:
             final_prompt = f"{persona_base_part}, {action_prompt_part}"
         else:
             final_prompt = action_prompt_part
-        
+
         extra_kwargs = {}
         target_img = self.config.persona_ref_image
         if chibi:
-            import re as _re
-            _imgs = list(getattr(self.config, "persona_ref_images", []) or [])
-            _q_imgs = [
-                _i
-                for _i in _imgs
-                if "chibi" in os.path.splitext(os.path.basename(str(_i)))[0].lower()
-                or _re.search(r"(^|[-_.])q\d*$", os.path.splitext(os.path.basename(str(_i)))[0].lower())
-            ]
-            if _q_imgs:
-                target_img = _q_imgs[0]
-        
+            chibi_ref_raw = str(getattr(self.config, "chibi_ref_image", "") or "").strip()
+            chibi_refs = [line.strip() for line in chibi_ref_raw.splitlines() if line.strip()]
+            if chibi_refs:
+                target_img = chibi_refs[0]
+            else:
+                _imgs = list(getattr(self.config, "persona_ref_images", []) or [])
+                _q_imgs = [_i for _i in _imgs if is_chibi_ref_path(_i)]
+                if _q_imgs:
+                    target_img = _q_imgs[0]
+
         if target_img:
             if target_img.startswith("http"):
                 extra_kwargs["persona_ref"] = target_img

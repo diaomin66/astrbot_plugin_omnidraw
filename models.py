@@ -14,6 +14,7 @@ from .constants import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_DRAW_ERROR_MESSAGE,
     DEFAULT_DRAW_PENDING_MESSAGE,
+    DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB,
     DEFAULT_OPTIMIZER_MODEL,
     DEFAULT_OPTIMIZER_STYLE,
     MAX_IMAGE_BYTES,
@@ -22,13 +23,19 @@ from .constants import (
     MAX_BATCH_LIMIT,
     OPTIMIZER_STYLE_OPTIONS,
 )
-from .utils import save_image_bytes, split_data_url
+from .utils import detect_image_kind, save_image_bytes, split_data_url
 
 PLUGIN_NAME = "astrbot_plugin_omnidraw"
 PLUGIN_AUTHOR = "雪碧bir"
 PLUGIN_VERSION = "3.4.1"
 DEFAULT_CACHE_CLEANUP_INTERVAL_HOURS = 24
 DEFAULT_MAX_CACHE_SIZE_MB = 512
+
+_CHIBI_KEYWORDS_SPLIT_RE = re.compile(r"[\s,，;；]+")
+_CSV_OR_LINES_SPLIT_RE = re.compile(r"[\s,]+")
+_MODELS_SPLIT_RE = re.compile(r"[\r\n,]+")
+_API_TYPE_NORM_RE = re.compile(r"[\s/-]+")
+_PERSONA_ID_NORM_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 
 @dataclass
@@ -116,6 +123,8 @@ class PluginConfig:
     verbose_report: bool
     show_generation_time: bool
     show_request_model: bool
+    send_large_image_as_file: bool = True
+    large_image_file_threshold_mb: int = DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB
 
     @classmethod
     def from_dict(
@@ -181,7 +190,7 @@ class PluginConfig:
         chibi_ref_image = str(chibi_conf.get("chibi_ref_image", "") or "").strip()
         chibi_keywords = [
             item
-            for item in re.split(r"[\s,，;；]+", str(chibi_conf.get("chibi_keywords", "") or ""))
+            for item in _CHIBI_KEYWORDS_SPLIT_RE.split(str(chibi_conf.get("chibi_keywords", "") or ""))
             if item
         ]
         if not chibi_keywords:
@@ -254,13 +263,13 @@ class PluginConfig:
         usage_conf["checkin_bonus_min"] = checkin_bonus_min
         usage_conf["checkin_bonus_max"] = checkin_bonus_max
 
-        enable_scheduled_cleanup = _to_bool(cache_conf.get("enable_scheduled_cleanup", False) or False)
+        enable_scheduled_cleanup = _to_bool(cache_conf.get("enable_scheduled_cleanup", False))
         scheduled_cleanup_interval_hours = _to_int(
             cache_conf.get("scheduled_cleanup_interval_hours", DEFAULT_CACHE_CLEANUP_INTERVAL_HOURS),
             DEFAULT_CACHE_CLEANUP_INTERVAL_HOURS,
             minimum=1,
         )
-        enable_size_limit_cleanup = _to_bool(cache_conf.get("enable_size_limit_cleanup", False) or False)
+        enable_size_limit_cleanup = _to_bool(cache_conf.get("enable_size_limit_cleanup", False))
         max_cache_size_mb = _to_int(
             cache_conf.get("max_cache_size_mb", DEFAULT_MAX_CACHE_SIZE_MB),
             DEFAULT_MAX_CACHE_SIZE_MB,
@@ -291,6 +300,15 @@ class PluginConfig:
         reply_conf["selfie_pending_message"] = selfie_pending_message
         reply_conf["draw_error_message"] = draw_error_message
         reply_conf["selfie_error_message"] = selfie_error_message
+
+        send_large_image_as_file = _to_bool(config_dict.get("send_large_image_as_file", True), True)
+        large_image_file_threshold_mb = _to_int(
+            config_dict.get("large_image_file_threshold_mb", DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB),
+            DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB,
+            minimum=1,
+        )
+        config_dict["send_large_image_as_file"] = send_large_image_as_file
+        config_dict["large_image_file_threshold_mb"] = large_image_file_threshold_mb
 
         return cls(
             providers=providers,
@@ -335,6 +353,8 @@ class PluginConfig:
             verbose_report=_to_bool(config_dict.get("verbose_report", False)),
             show_generation_time=_to_bool(config_dict.get("show_generation_time", False)),
             show_request_model=_to_bool(config_dict.get("show_request_model", False)),
+            send_large_image_as_file=send_large_image_as_file,
+            large_image_file_threshold_mb=large_image_file_threshold_mb,
         )
 
     def get_provider(self, provider_id: str) -> Optional[ProviderConfig]:
@@ -347,12 +367,6 @@ class PluginConfig:
         for provider in self.video_providers:
             if provider.id == provider_id:
                 return provider
-        return None
-
-    def get_persona(self, persona_id: str) -> Optional[PersonaProfile]:
-        for persona in self.personas:
-            if persona.id == persona_id:
-                return persona
         return None
 
 
@@ -380,27 +394,33 @@ def _split_csv_or_lines(value: Any) -> List[str]:
     if isinstance(value, (list, tuple)):
         items = value
     else:
-        items = re.split(r"[\s,]+", str(value).replace("\r", "\n"))
+        items = _CSV_OR_LINES_SPLIT_RE.split(str(value).replace("\r", "\n"))
     return [str(item).strip() for item in items if str(item).strip()]
+
+
+def _dedupe_preserve_order(items: List[str]) -> List[str]:
+    seen: Set[str] = set()
+    result: List[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
 
 
 def _parse_models(value: Any) -> List[str]:
     if isinstance(value, (list, tuple)):
         raw_items = value
     elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
-        raw_items = re.split(r"[\r\n,]+", str(value))
+        raw_items = _MODELS_SPLIT_RE.split(str(value))
     else:
         raw_items = []
-    seen = set()
-    models = []
-    for item in raw_items:
-        if isinstance(item, (dict, list, tuple, set)) or item is None:
-            continue
-        model = str(item).strip()
-        if model and model not in seen:
-            seen.add(model)
-            models.append(model)
-    return models
+    cleaned = [
+        str(item).strip()
+        for item in raw_items
+        if item is not None and not isinstance(item, (dict, list, tuple, set))
+    ]
+    return _dedupe_preserve_order(cleaned)
 
 
 def _normalize_api_type(value: Any, is_video: bool) -> str:
@@ -409,7 +429,7 @@ def _normalize_api_type(value: Any, is_video: bool) -> str:
         return "async_task" if is_video else "openai_image"
     lowered = raw.lower()
     if is_video:
-        normalized = re.sub(r"[\s/-]+", "_", lowered).strip("_")
+        normalized = _API_TYPE_NORM_RE.sub("_", lowered).strip("_")
         if normalized in {
             "openai_chat",
             "openai_chat_completion",
@@ -428,7 +448,7 @@ def _normalize_api_type(value: Any, is_video: bool) -> str:
         }:
             return "openai_sync"
         return "async_task"
-    if lowered in {"gemini", "gemini_official", "google_gemini"} or "gemini" in lowered or "gemini" in raw.lower():
+    if "gemini" in lowered:
         return APIType.GEMINI_OFFICIAL
     if lowered in {"custom_endpoint", "custom"} or "自定义" in raw:
         return APIType.CUSTOM_ENDPOINT
@@ -459,7 +479,7 @@ def _normalize_reference_image_mode(value: Any) -> str:
     raw = str(value or "").strip()
     if not raw:
         return "auto"
-    normalized = re.sub(r"[\s/-]+", "_", raw.lower()).strip("_")
+    normalized = _API_TYPE_NORM_RE.sub("_", raw.lower()).strip("_")
     if normalized in {"url_upload", "upload_url", "upload", "image_urls", "url"} or "上传" in raw:
         return "url_upload"
     if normalized in {"multipart", "form", "form_data"}:
@@ -560,8 +580,8 @@ def _normalize_provider_configs(config_dict: Dict[str, Any], key: str, is_video:
         raw_provider["api_type"] = provider.api_type
         raw_provider["model"] = provider.model
         raw_provider["available_models"] = list(provider.available_models)
-        raw_provider["default_params"] = provider.default_params
         if not is_video:
+            raw_provider["default_params"] = provider.default_params
             for legacy_default_key in (
                 "default_size",
                 "default_resolution",
@@ -601,34 +621,14 @@ def _normalize_provider_configs(config_dict: Dict[str, Any], key: str, is_video:
 
 
 def _parse_chain(value: Any) -> List[str]:
-    if isinstance(value, (list, tuple)):
-        raw_items = [str(item).strip() for item in value if str(item).strip()]
-    else:
-        raw_items = [item for item in _split_csv_or_lines(value) if item]
-    chain = []
-    seen = set()
-    for item in raw_items:
-        if item in seen:
-            continue
-        seen.add(item)
-        chain.append(item)
-    return chain
-
-
-def _parse_allowed_users(value: Any) -> List[str]:
-    return _split_csv_or_lines(value)
+    return _dedupe_preserve_order(_split_csv_or_lines(value))
 
 
 def _merge_unique_values(*values: Any) -> List[str]:
-    merged = []
-    seen = set()
+    merged: List[str] = []
     for value in values:
-        for item in _parse_allowed_users(value):
-            if item in seen:
-                continue
-            seen.add(item)
-            merged.append(item)
-    return merged
+        merged.extend(_split_csv_or_lines(value))
+    return _dedupe_preserve_order(merged)
 
 
 def _normalize_reply_text(value: Any, default: str) -> str:
@@ -810,7 +810,7 @@ def _normalize_persona_profiles(
             "persona_ref_image",
             raw_profile.get("persona_ref_images", raw_profile.get("ref_images", [])),
         )
-        processed_images = _process_persona_images(raw_images, refs_dir, cleanup=False)
+        processed_images = _process_persona_images(raw_images, refs_dir)
         active_refs.extend(processed_images)
         profiles.append(
             PersonaProfile(
@@ -821,15 +821,12 @@ def _normalize_persona_profiles(
             )
         )
 
-    if not profiles:
-        profiles.append(PersonaProfile(id="default", name="默认助理", base_prompt="", ref_images=[]))
-
     if cleanup:
         _cleanup_unused_persona_refs(refs_dir, active_refs)
 
-    active_id = str(persona_conf.get("active_persona_id", "")).strip()
+    active_id = str(persona_conf.get("active_persona_id", "")).strip().lower()
     active_persona = next(
-        (profile for profile in profiles if profile.id == active_id or profile.id.lower() == active_id.lower()),
+        (profile for profile in profiles if profile.id.lower() == active_id),
         profiles[0],
     )
     return profiles, active_persona
@@ -839,7 +836,7 @@ def _normalize_persona_id(raw_id: Any, name: str, index: int, used_ids: Set[str]
     candidate = str(raw_id or "").strip()
     if not candidate:
         candidate = "default" if index == 0 else name
-    candidate = re.sub(r"[^a-zA-Z0-9_-]+", "_", candidate).strip("_").lower()
+    candidate = _PERSONA_ID_NORM_RE.sub("_", candidate).strip("_").lower()
     if not candidate:
         candidate = "default" if index == 0 else f"persona_{index + 1}"
 
@@ -852,7 +849,7 @@ def _normalize_persona_id(raw_id: Any, name: str, index: int, used_ids: Set[str]
     return candidate
 
 
-def _process_persona_images(raw_images: Any, refs_dir: str, cleanup: bool = True) -> List[str]:
+def _process_persona_images(raw_images: Any, refs_dir: str) -> List[str]:
     os.makedirs(refs_dir, exist_ok=True)
     processed_images = []
     plugin_data_dir = os.path.abspath(os.path.dirname(refs_dir))
@@ -876,8 +873,6 @@ def _process_persona_images(raw_images: Any, refs_dir: str, cleanup: bool = True
             if _is_safe_persisted_image_path(img_ref, plugin_data_dir):
                 processed_images.append(os.path.abspath(img_ref))
 
-    if cleanup:
-        _cleanup_unused_persona_refs(refs_dir, processed_images)
     return processed_images
 
 
@@ -930,14 +925,14 @@ def _is_safe_persisted_image_path(image_ref: str, plugin_data_dir: str) -> bool:
         if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size <= 0 or file_stat.st_size > MAX_IMAGE_BYTES:
             return False
         with open(candidate, "rb") as file:
-            image_kind = _detect_image_kind(file.read(32))
+            image_kind = detect_image_kind(file.read(32))
     except (OSError, ValueError):
         return False
     return _image_kind_matches_extension(image_kind, extension)
 
 
 def _is_page_preview_ref(image_ref: str) -> bool:
-    return "astrbot_plugin_omnidraw/get_image" in str(image_ref)
+    return f"{PLUGIN_NAME}/get_image" in str(image_ref)
 
 
 def _save_data_url_image(data_url: str, refs_dir: str, idx: int) -> str:
@@ -945,31 +940,13 @@ def _save_data_url_image(data_url: str, refs_dir: str, idx: int) -> str:
         image_bytes, content_type = split_data_url(data_url)
         if len(image_bytes) <= 0 or len(image_bytes) > MAX_IMAGE_BYTES:
             return ""
-        image_kind = _detect_image_kind(image_bytes[:32])
+        image_kind = detect_image_kind(image_bytes[:32])
         expected_extension = str(content_type or "").lower().split("/", 1)[-1]
         if not _image_kind_matches_extension(image_kind, expected_extension):
             return ""
         return save_image_bytes(image_bytes, refs_dir, data_url, "ref", idx, content_type)
     except (ValueError, binascii.Error, OSError):
         return ""
-
-
-def _detect_image_kind(header: bytes) -> str:
-    if header.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if header.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if header.startswith((b"GIF87a", b"GIF89a")):
-        return "gif"
-    if len(header) >= 12 and header.startswith(b"RIFF") and header[8:12] == b"WEBP":
-        return "webp"
-    if header.startswith(b"BM"):
-        return "bmp"
-    if header.startswith((b"II*\x00", b"MM\x00*")):
-        return "tiff"
-    if len(header) >= 12 and header[4:8] == b"ftyp" and header[8:12] in {b"avif", b"avis"}:
-        return "avif"
-    return ""
 
 
 def _image_kind_matches_extension(image_kind: str, extension: str) -> bool:

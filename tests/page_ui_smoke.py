@@ -81,6 +81,8 @@ def fixture_config():
         "verbose_report": "false",
         "show_generation_time": True,
         "show_request_model": True,
+        "send_large_image_as_file": True,
+        "large_image_file_threshold_mb": 25,
     }
 
 
@@ -151,6 +153,8 @@ def check_payload(payload, source):
     assert payload["optimizer_config"]["enable_optimizer"] is False
     assert payload["optimizer_config"]["use_astrbot_provider"] is True
     assert payload["verbose_report"] is False
+    assert payload["send_large_image_as_file"] is True
+    assert payload["large_image_file_threshold_mb"] == 25
 
 
 def run_browser(channel, output):
@@ -514,6 +518,11 @@ def run_browser(channel, output):
             adv_page.add_init_script(BRIDGE_SCRIPT.replace("CONFIG", json.dumps(source)))
             adv_page.goto(url)
             ready(adv_page)
+            expect(adv_page.locator("#send_large_image_as_file")).to_be_checked()
+            expect(adv_page.locator("#large_image_file_threshold_mb")).to_have_value("25")
+            adv_page.locator("#large_image_file_threshold_mb").fill("18")
+            adv_page.locator('label[for="send_large_image_as_file"]').get_by_role("switch").click()
+            expect(adv_page.locator("#send_large_image_as_file")).not_to_be_checked()
             navigate(adv_page, "tab-nodes")
             adv_panel = adv_page.locator('details[data-advanced-panel="0"]')
             expect(adv_panel).to_be_visible()
@@ -529,7 +538,10 @@ def run_browser(channel, output):
             adv_page.locator("#prov-max-refs-0").fill("5")
             adv_page.locator('[data-action="save-config"]').click()
             adv_page.wait_for_function("window.testCalls.length === 1")
-            saved_node = adv_page.evaluate("window.testCalls[0].payload.providers[0]")
+            saved_payload = adv_page.evaluate("window.testCalls[0].payload")
+            assert saved_payload["send_large_image_as_file"] is False
+            assert saved_payload["large_image_file_threshold_mb"] == 18
+            saved_node = saved_payload["providers"][0]
             assert saved_node["advanced_options"] == {
                 "async_image_task": True,
                 "async_poll_timeout": 180,

@@ -8,7 +8,6 @@ from urllib.parse import urlparse
 from ..constants import APIType
 
 
-GIF_MODELS = ("gpt-image-2.6-sunburst", "gpt-image-2.6-flare")
 GIF_DEFAULT_FRAME_COUNT = 9
 GIF_DEFAULT_FRAME_DURATION_MS = 200
 GIF_MIN_FRAME_COUNT = 2
@@ -17,6 +16,8 @@ GIF_MIN_FRAME_DURATION_MS = 20
 GIF_MAX_FRAME_DURATION_MS = 2000
 
 _GIF_MODEL_RE = re.compile(r"gpt-image-2\.6-(?:sunburst|flare)(?:-\d{4}-\d{2}-\d{2})?", re.IGNORECASE)
+_GIF_DIGITS_RE = re.compile(r"[0-9]+")
+_GIF_SIZE_RE = re.compile(r"([0-9]{1,6})x([0-9]{1,6})")
 
 
 def is_gif_request(options: Mapping[str, Any]) -> bool:
@@ -40,7 +41,7 @@ def _bounded_integer(value: Any, name: str, default: int, minimum: int, maximum:
         return default
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise ValueError(f"GIF 参数 {name} 必须是 {minimum} 至 {maximum} 的整数。")
-    if isinstance(value, str) and not re.fullmatch(r"[0-9]+", value.strip()):
+    if isinstance(value, str) and not _GIF_DIGITS_RE.fullmatch(value.strip()):
         raise ValueError(f"GIF 参数 {name} 必须是 {minimum} 至 {maximum} 的整数。")
     try:
         number = int(value)
@@ -80,7 +81,7 @@ def normalize_gif_options(options: Mapping[str, Any]) -> dict[str, Any]:
     resolution = normalized.pop("resolution", "")
     size = str(normalized.get("size") or resolution or "auto").strip().lower()
     if size != "auto":
-        match = re.fullmatch(r"([0-9]{1,6})x([0-9]{1,6})", size)
+        match = _GIF_SIZE_RE.fullmatch(size)
         if not match or any(int(edge) <= 0 or int(edge) % 16 for edge in match.groups()):
             raise ValueError("GIF size 必须是 auto 或宽高均为正整数且为 16 倍数的尺寸，例如 512x512。")
         size = f"{int(match.group(1))}x{int(match.group(2))}"

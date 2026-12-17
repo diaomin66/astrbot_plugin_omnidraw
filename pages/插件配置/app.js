@@ -12,6 +12,7 @@ const defaultCacheConfig = {
     max_cache_size_mb: 512
 };
 
+const DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB = 25;
 const GEMINI_OFFICIAL_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const GEMINI_DEFAULT_MODEL = "gemini-3.1-flash-image";
 const GEMINI_DEFAULT_MODELS = [GEMINI_DEFAULT_MODEL, "gemini-3-pro-image-preview"];
@@ -52,11 +53,13 @@ const mockConfig = {
         { id: "node_1", api_type: "openai_image", base_url: "https://api.example.com/v1", model: "gpt-image-2.6-flare", available_models: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"], timeout: 120, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0, async_poll_path: "", api_keys: "" }
     ],
     video_providers: [
-        { id: "video_node_1", api_type: "async_task", base_url: "https://api.example.com/v1", model: "veo", available_models: ["veo"], timeout: 300, default_size: "", default_params: "", api_keys: "" }
+        { id: "video_node_1", api_type: "async_task", base_url: "https://api.example.com/v1", model: "veo", available_models: ["veo"], timeout: 300, default_size: "", api_keys: "" }
     ],
     verbose_report: false,
     show_generation_time: false,
-    show_request_model: false
+    show_request_model: false,
+    send_large_image_as_file: true,
+    large_image_file_threshold_mb: DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB
 };
 
 const mockUsageStats = {
@@ -112,20 +115,18 @@ let state = {
     video_providers: [],
     verbose_report: false,
     show_generation_time: false,
-    show_request_model: false
+    show_request_model: false,
+    send_large_image_as_file: true,
+    large_image_file_threshold_mb: DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB
 };
 
 let initialized = false;
 let dirtyState = false;
 let editRevision = 0;
-let usageRequestVersion = 0;
-let cacheRequestVersion = 0;
-let usageRequest = null;
-let cacheRequest = null;
 let usageLoaded = false;
 let cacheLoaded = false;
 let activeTabId = "tab-basic";
-const expandedAdvancedProviders = new Set();
+const expandedAdvancedProviders = new WeakSet();
 const openedTabs = new Set([activeTabId]);
 const deferredPanels = new Map();
 const renderedMarkup = new WeakMap();
@@ -139,14 +140,37 @@ let activePreviewRequests = 0;
 // Keep fields not represented by this UI intact during a read/edit/save cycle.
 let originalConfig = {};
 
+const HTML_ESCAPE_MAP = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+};
+
 function escapeHtml(value) {
-    return String(value ?? "").replace(/[&<>"']/g, (char) => ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&#39;"
-    }[char]));
+    return String(value ?? "").replace(/[&<>"']/g, (char) => HTML_ESCAPE_MAP[char]);
+}
+
+function clampNumber(value, min, max, fallback = 0, asInt = false) {
+    const parsed = asInt ? parseInt(value, 10) : parseFloat(value);
+    const num = Number.isFinite(parsed) ? parsed : fallback;
+    return Math.min(max, Math.max(min, num));
+}
+
+const VALID_REF_MODES = new Set(["auto", "url_upload", "multipart"]);
+
+function normalizeAdvancedOptions(provider) {
+    const adv = (provider?.advanced_options && typeof provider.advanced_options === "object") ? provider.advanced_options : {};
+    const pick = (key) => (key in adv ? adv[key] : provider?.[key]);
+    const rawRefMode = String(pick("reference_image_mode") || "").trim().toLowerCase();
+    return {
+        async_image_task: normalizeBool(pick("async_image_task")),
+        reference_image_mode: VALID_REF_MODES.has(rawRefMode) ? rawRefMode : "auto",
+        max_reference_images: clampNumber(pick("max_reference_images") ?? 0, 0, 14, 0, true),
+        async_poll_timeout: clampNumber(pick("async_poll_timeout") ?? 0, 0, 3600, 0, false),
+        async_poll_path: String(pick("async_poll_path") ?? "").trim()
+    };
 }
 
 function parsePreset(rawPreset) {
@@ -504,7 +528,7 @@ function normalizeChibiConfig(raw) {
         : String(source.chibi_keywords || "").trim();
     return {
         ...source,
-        enable_chibi: source.enable_chibi === true || source.enable_chibi === "true" || source.enable_chibi === 1,
+        enable_chibi: normalizeBool(source.enable_chibi),
         chibi_ref_image: String(source.chibi_ref_image || ""),
         chibi_keywords: keywords || defaultChibiConfig.chibi_keywords,
         chibi_prompt: String(source.chibi_prompt || "").trim() || defaultChibiConfig.chibi_prompt,
@@ -562,6 +586,7 @@ function uniqueProviderId(prefix, providers) {
 }
 
 function updateMetrics() {
+    if (!initialized) return;
     byId("metric-image-nodes").textContent = state.providers.length;
     byId("metric-video-nodes").textContent = state.video_providers.length;
     byId("metric-presets").textContent = state.presets.filter((preset) => preset.name.trim()).length;
@@ -619,32 +644,55 @@ function renderUsageStats() {
     }).join("") || `<div class="empty-state">${usageLoaded ? "今日暂无生图记录" : "统计尚未加载"}</div>`);
 }
 
-async function loadUsageStats(showToastOnSuccess = false) {
-    try {
-        if (!usageRequest) {
-            const requestVersion = ++usageRequestVersion;
-            usageRequest = (async () => {
-                try {
-                    byId("usage-stat-date").textContent = "统计读取中...";
-                    const res = await bridge.apiGet("get_usage_stats");
-                    if (requestVersion !== usageRequestVersion) return;
-                    if (res?.success === false) throw new Error(res.message || "统计读取失败");
-                    state.usage_stats = normalizeUsageStats(res?.stats || res || {});
-                    usageLoaded = true;
-                    renderUsageStats();
-                } finally {
-                    usageRequest = null;
-                }
-            })();
+function createStatsLoader({ apiName, onBeforeFetch, onData, render, errorMessage, successToast, failToast }) {
+    let requestVersion = 0;
+    let inFlight = null;
+    const loader = async (showToastOnSuccess = false) => {
+        try {
+            if (!inFlight) {
+                const version = ++requestVersion;
+                inFlight = (async () => {
+                    try {
+                        onBeforeFetch?.();
+                        const res = await bridge.apiGet(apiName);
+                        if (version !== requestVersion) return;
+                        if (res?.success === false) throw new Error(res.message || errorMessage);
+                        onData(res?.stats || res || {});
+                        render();
+                    } finally {
+                        inFlight = null;
+                    }
+                })();
+            }
+            await inFlight;
+            if (showToastOnSuccess) showToast(successToast);
+        } catch (error) {
+            console.error(error);
+            if (showToastOnSuccess) showToast(failToast, "error");
+            render();
         }
-        await usageRequest;
-        if (showToastOnSuccess) showToast("统计已刷新");
-    } catch (error) {
-        console.error(error);
-        if (showToastOnSuccess) showToast("统计刷新失败", "error");
-        renderUsageStats();
-    }
+    };
+    loader.bumpVersion = () => {
+        requestVersion += 1;
+    };
+    return loader;
 }
+
+const loadUsageStats = createStatsLoader({
+    apiName: "get_usage_stats",
+    onBeforeFetch: () => {
+        const el = byId("usage-stat-date");
+        if (el) el.textContent = "统计读取中...";
+    },
+    onData: (raw) => {
+        state.usage_stats = normalizeUsageStats(raw);
+        usageLoaded = true;
+    },
+    render: renderUsageStats,
+    errorMessage: "统计读取失败",
+    successToast: "统计已刷新",
+    failToast: "统计刷新失败"
+});
 
 function renderCacheStats() {
     if (deferPanel("tab-usage", renderCacheStats)) return;
@@ -661,31 +709,17 @@ function renderCacheStats() {
     if (byId("cache-refs-size")) byId("cache-refs-size").textContent = refs.human_size || "0 B";
 }
 
-async function loadCacheStats(showToastOnSuccess = false) {
-    try {
-        if (!cacheRequest) {
-            const requestVersion = ++cacheRequestVersion;
-            cacheRequest = (async () => {
-                try {
-                    const res = await bridge.apiGet("get_cache_stats");
-                    if (requestVersion !== cacheRequestVersion) return;
-                    if (res?.success === false) throw new Error(res.message || "缓存统计读取失败");
-                    state.cache_stats = normalizeCacheStats(res?.stats || res || {});
-                    cacheLoaded = true;
-                    renderCacheStats();
-                } finally {
-                    cacheRequest = null;
-                }
-            })();
-        }
-        await cacheRequest;
-        if (showToastOnSuccess) showToast("缓存统计已刷新");
-    } catch (error) {
-        console.error(error);
-        if (showToastOnSuccess) showToast("缓存统计刷新失败", "error");
-        renderCacheStats();
-    }
-}
+const loadCacheStats = createStatsLoader({
+    apiName: "get_cache_stats",
+    onData: (raw) => {
+        state.cache_stats = normalizeCacheStats(raw);
+        cacheLoaded = true;
+    },
+    render: renderCacheStats,
+    errorMessage: "缓存统计读取失败",
+    successToast: "缓存统计已刷新",
+    failToast: "缓存统计刷新失败"
+});
 
 async function clearCache(btn) {
     btn.disabled = true;
@@ -694,7 +728,7 @@ async function clearCache(btn) {
     try {
         const res = await bridge.apiPost("clear_cache", {});
         if (res?.success) {
-            cacheRequestVersion += 1;
+            loadCacheStats.bumpVersion();
             cacheLoaded = true;
             state.cache_stats = normalizeCacheStats(res.stats || {});
             renderCacheStats();
@@ -816,7 +850,8 @@ function handleRouteChipClick(chip) {
     setDirty();
 }
 
-function renderSelectors(changedRoute) {
+function renderRouteSelectors(changedRoute) {
+    if (deferPanel("tab-hub", renderRouteSelectors)) return;
     const renderPrimaryTo = (routeName) => {
         const def = routeDefs[routeName];
         const container = byId(def.selectorId);
@@ -824,8 +859,7 @@ function renderSelectors(changedRoute) {
         if (!container || !hiddenInput) return;
         const currentVal = routePrimary(routeName);
         hiddenInput.value = currentVal;
-        const sourceList = def.source();
-        const html = sourceList.map((node) => {
+        const html = def.source().map((node) => {
             const nodeId = node.id || node["节点ID"];
             if (!nodeId) return "";
             const isActive = nodeId === currentVal;
@@ -845,11 +879,9 @@ function renderSelectors(changedRoute) {
         const enabled = Boolean(state.route_backup_enabled[routeName] || backups.length);
         state.route_backup_enabled[routeName] = enabled;
         toggle.checked = enabled;
-        toggle.closest(".route-backup-panel")?.classList.toggle("is-enabled", enabled);
         toggle.closest(".route-control")?.classList.toggle("has-backups-enabled", enabled);
 
-        const sourceList = def.source();
-        const html = sourceList.map((node) => {
+        const html = def.source().map((node) => {
             const nodeId = node.id || node["节点ID"];
             if (!nodeId || nodeId === primary) return "";
             const order = backups.indexOf(nodeId);
@@ -861,29 +893,30 @@ function renderSelectors(changedRoute) {
         notifyRender(toggle.parentElement);
     };
 
-    const renderSingleTo = (containerId, sourceList, inputId) => {
-        const container = byId(containerId);
-        const hiddenInput = byId(inputId);
-        if (!container || !hiddenInput) return;
-        const currentVal = hiddenInput.value;
-        const html = sourceList.map((node) => {
-            const nodeId = node.id || node["节点ID"];
-            if (!nodeId) return "";
-            const isActive = nodeId === currentVal;
-            return `<button type="button" class="selector-chip ${isActive ? "active" : ""}" aria-pressed="${isActive}" data-id="${escapeHtml(nodeId)}" data-input="${escapeHtml(inputId)}">${escapeHtml(nodeId)}</button>`;
-        }).join("");
-        replaceMarkup(container, html || '<span class="empty-hint">暂无可选节点</span>');
-    };
+    for (const routeName of (routeDefs[changedRoute] ? [changedRoute] : Object.keys(routeDefs))) {
+        renderPrimaryTo(routeName);
+        renderBackupTo(routeName);
+    }
+}
 
-    if (!deferPanel("tab-hub", renderSelectors)) {
-        for (const routeName of (routeDefs[changedRoute] ? [changedRoute] : Object.keys(routeDefs))) {
-            renderPrimaryTo(routeName);
-            renderBackupTo(routeName);
-        }
-    }
-    if (!deferPanel("tab-optimizer", renderSelectors)) {
-        renderSingleTo("sel-opt-chain", state.providers, "opt_chain");
-    }
+function renderOptimizerSelector() {
+    if (deferPanel("tab-optimizer", renderOptimizerSelector)) return;
+    const container = byId("sel-opt-chain");
+    const hiddenInput = byId("opt_chain");
+    if (!container || !hiddenInput) return;
+    const currentVal = hiddenInput.value;
+    const html = state.providers.map((node) => {
+        const nodeId = node.id || node["节点ID"];
+        if (!nodeId) return "";
+        const isActive = nodeId === currentVal;
+        return `<button type="button" class="selector-chip ${isActive ? "active" : ""}" aria-pressed="${isActive}" data-id="${escapeHtml(nodeId)}" data-input="opt_chain">${escapeHtml(nodeId)}</button>`;
+    }).join("");
+    replaceMarkup(container, html || '<span class="empty-hint">暂无可选节点</span>');
+}
+
+function renderSelectors(changedRoute) {
+    renderRouteSelectors(changedRoute);
+    if (!changedRoute) renderOptimizerSelector();
 }
 
 function renderPersonaProfiles() {
@@ -1039,8 +1072,8 @@ function renderPresets() {
         <div class="list-item">
             <input type="text" class="input-glass preset-name" aria-label="快捷指令名称 ${i + 1}" placeholder="快捷指令名" value="${escapeHtml(p.name)}" data-sync="preset-name" data-index="${i}">
             <span class="preset-arrow">→</span>
-            <input type="text" class="input-glass preset-prompt" aria-label="快捷指令提示词 ${i + 1}" placeholder="提示词与参数" value="${escapeHtml(p.prompt)}" data-sync="preset-prompt" data-index="${i}">
-            <button data-action="del-preset" data-index="${i}" class="btn-glass-secondary btn-danger" type="button">移除</button>
+            <input type="text" class="input-glass" aria-label="快捷指令提示词 ${i + 1}" placeholder="提示词与参数" value="${escapeHtml(p.prompt)}" data-sync="preset-prompt" data-index="${i}">
+            <button data-action="del-preset" data-index="${i}" class="btn-danger" type="button">移除</button>
         </div>
     `).join("");
     replaceMarkup(byId("presets-container"), html || '<div class="empty-state">尚未配置快捷指令</div>');
@@ -1109,13 +1142,12 @@ function renderProviderCard(p, i, isVideo) {
     `).join("") || '<span class="empty-hint">暂无模型</span>';
 
     const supportsAsyncAndRefMode = !isVideo && (p.api_type === "openai_image" || p.api_type === "custom_endpoint");
-    const asyncEnabled = Boolean(p.async_image_task);
-    const refMode = ["auto", "url_upload", "multipart"].includes(String(p.reference_image_mode || "").toLowerCase())
-        ? String(p.reference_image_mode).toLowerCase()
-        : "auto";
-    const maxRefs = Math.min(14, Math.max(0, parseInt(p.max_reference_images ?? 0, 10) || 0));
-    const asyncPollTimeout = Math.min(3600, Math.max(0, parseFloat(p.async_poll_timeout ?? 0) || 0));
-    const asyncPollPath = String(p.async_poll_path ?? "").trim();
+    const advOpts = normalizeAdvancedOptions(p);
+    const asyncEnabled = advOpts.async_image_task;
+    const refMode = advOpts.reference_image_mode;
+    const maxRefs = advOpts.max_reference_images;
+    const asyncPollTimeout = advOpts.async_poll_timeout;
+    const asyncPollPath = advOpts.async_poll_path;
     const advSummaryParts = [];
     if (asyncEnabled) advSummaryParts.push(asyncPollTimeout > 0 ? `异步轮询 ${asyncPollTimeout}s` : "异步轮询");
     if (asyncPollPath) advSummaryParts.push("自定义轮询路径");
@@ -1124,7 +1156,7 @@ function renderProviderCard(p, i, isVideo) {
     if (maxRefs > 0) advSummaryParts.push(`最多 ${maxRefs} 张`);
     const advHasCustom = advSummaryParts.length > 0;
     const advSummaryText = advHasCustom ? advSummaryParts.join(" · ") : "默认";
-    const advIsOpen = expandedAdvancedProviders.has(i);
+    const advIsOpen = expandedAdvancedProviders.has(p);
 
     const asyncChips = [
         ["false", "同步（默认）"],
@@ -1146,7 +1178,7 @@ function renderProviderCard(p, i, isVideo) {
         <div class="node-card">
             <div class="node-card-header">
                 <input type="text" class="input-glass node-id-input" aria-label="${isVideo ? "视频节点 ID" : "图像节点 ID"}" placeholder="${isVideo ? "视频节点 ID" : "图像节点 ID"}" value="${escapeHtml(p.id)}" data-sync="${prefix}-id" data-index="${i}">
-                <button data-action="${delAction}" data-index="${i}" class="btn-ghost btn-danger" type="button">移除节点</button>
+                <button data-action="${delAction}" data-index="${i}" class="btn-danger" type="button">移除节点</button>
             </div>
             <div class="node-form-grid">
                 <div class="form-group">
@@ -1168,7 +1200,7 @@ function renderProviderCard(p, i, isVideo) {
                     <div class="chip-group">${modelChips}</div>
                     <div class="model-row">
                         <input type="text" class="input-glass" id="${modelInputId}" data-model-input="${isVideo ? "video" : "image"}" data-index="${i}" placeholder="${isVideo ? "输入视频模型名称" : "输入新模型名称"}">
-                        <button data-action="${addModelAction}" data-index="${i}" class="btn-glass-secondary" type="button">添加模型</button>
+                        <button data-action="${addModelAction}" data-index="${i}" type="button">添加模型</button>
                     </div>
                     ${!isVideo && p.api_type === "openai_image" && /^gpt-image-2\.6-(?:sunburst|flare)(?:-\d{4}-\d{2}-\d{2})?$/.test(p.model) ? '<p class="field-hint">此模型可请求 GIF；需要服务商开放 GIF preview 权限。使用 /gif，尺寸建议 auto。</p>' : ""}
                 </div>
@@ -1266,6 +1298,8 @@ function bindBasicFields() {
     byId("verbose_report").checked = Boolean(state.verbose_report);
     byId("show_generation_time").checked = Boolean(state.show_generation_time);
     byId("show_request_model").checked = Boolean(state.show_request_model);
+    byId("send_large_image_as_file").checked = Boolean(state.send_large_image_as_file);
+    byId("large_image_file_threshold_mb").value = state.large_image_file_threshold_mb || DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB;
 }
 
 function readBasicFields() {
@@ -1318,19 +1352,22 @@ function readBasicFields() {
     state.verbose_report = byId("verbose_report").checked;
     state.show_generation_time = byId("show_generation_time").checked;
     state.show_request_model = byId("show_request_model").checked;
+    state.send_large_image_as_file = byId("send_large_image_as_file").checked;
+    state.large_image_file_threshold_mb = Math.max(
+        1,
+        parseInt(byId("large_image_file_threshold_mb").value, 10) || DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB
+    );
 }
 
 function serializeImageProvider(p) {
     const out = { ...p };
-    const asyncTask = Boolean(out.async_image_task);
-    const refMode = ["auto", "url_upload", "multipart"].includes(String(out.reference_image_mode || "").toLowerCase())
-        ? String(out.reference_image_mode).toLowerCase()
-        : "auto";
-    const maxRefs = Math.min(14, Math.max(0, parseInt(out.max_reference_images ?? 0, 10) || 0));
-    const asyncTimeout = Math.min(3600, Math.max(0, parseFloat(out.async_poll_timeout ?? 0) || 0));
-    const asyncPollPath = String(out.async_poll_path ?? "").trim();
+    const advOpts = normalizeAdvancedOptions(out);
     const hasAdvObj = Boolean(out.advanced_options && typeof out.advanced_options === "object");
-    const hasCustomAdv = asyncTask || refMode !== "auto" || maxRefs > 0 || asyncTimeout > 0 || Boolean(asyncPollPath);
+    const hasCustomAdv = advOpts.async_image_task
+        || advOpts.reference_image_mode !== "auto"
+        || advOpts.max_reference_images > 0
+        || advOpts.async_poll_timeout > 0
+        || Boolean(advOpts.async_poll_path);
     delete out.async_image_task;
     delete out.reference_image_mode;
     delete out.max_reference_images;
@@ -1339,18 +1376,13 @@ function serializeImageProvider(p) {
     if (hasAdvObj || hasCustomAdv) {
         out.advanced_options = {
             ...(hasAdvObj ? out.advanced_options : {}),
-            async_image_task: asyncTask,
-            async_poll_timeout: asyncTimeout,
-            async_poll_path: asyncPollPath,
-            reference_image_mode: refMode,
-            max_reference_images: maxRefs
+            ...advOpts
         };
     }
     return out;
 }
 
-function buildPayload(readForm = true) {
-    if (readForm) readBasicFields();
+function buildPayload() {
     return {
         ...originalConfig,
         permission_config: state.permission_config,
@@ -1365,7 +1397,9 @@ function buildPayload(readForm = true) {
         video_providers: state.video_providers,
         verbose_report: state.verbose_report,
         show_generation_time: state.show_generation_time,
-        show_request_model: state.show_request_model
+        show_request_model: state.show_request_model,
+        send_large_image_as_file: state.send_large_image_as_file,
+        large_image_file_threshold_mb: state.large_image_file_threshold_mb
     };
 }
 
@@ -1384,11 +1418,13 @@ function isCompleteCustomEndpoint(value) {
 }
 
 function validateConfig() {
+    if (byId("usage_enable").checked && parseInt(byId("usage_daily_limit").value, 10) < 0) return "每日生图上限不能小于 0";
     const checkinMin = readNonnegativeIntInput("usage_checkin_min", 0);
     const checkinMax = readNonnegativeIntInput("usage_checkin_max", 0);
     if (byId("usage_checkin_enable").checked && checkinMax < checkinMin) return "签到奖励最大张数不能小于最小张数";
     if (byId("cache_scheduled_enable").checked && readNonnegativeIntInput("cache_scheduled_hours", 0) <= 0) return "定时清理间隔必须大于 0";
     if (byId("cache_limit_enable").checked && readNonnegativeIntInput("cache_max_mb", 0) <= 0) return "缓存容量上限必须大于 0";
+    if (byId("send_large_image_as_file").checked && readNonnegativeIntInput("large_image_file_threshold_mb", 0) <= 0) return "原图转文件体积阈值必须大于 0";
 
     readBasicFields();
     const validateList = (list, label) => {
@@ -1407,14 +1443,12 @@ function validateConfig() {
         const missing = routeChain(routeName).find((nodeId) => !ids.has(nodeId));
         return missing ? `${label}链路包含不存在的节点：${missing}` : "";
     };
-    writeActivePersonaFieldsFromForm();
     const personaIds = state.persona_config.profiles.map((profile) => String(profile.id || "").trim()).filter(Boolean);
     const personaNames = state.persona_config.profiles.map((profile) => String(profile.persona_name || "").trim());
     const duplicatePersonaIds = personaIds.filter((id, idx) => personaIds.indexOf(id) !== idx);
     if (!state.persona_config.profiles.length) return "至少需要保留一个人设";
     if (personaNames.some((name) => !name)) return "人设名称不能为空";
     if (duplicatePersonaIds.length) return `人设 ID 重复：${duplicatePersonaIds[0]}`;
-    if (state.usage_config.enable_daily_limit && parseInt(byId("usage_daily_limit").value, 10) < 0) return "每日生图上限不能小于 0";
     return validateList(state.providers, "图像")
         || validateList(state.video_providers, "视频")
         || validateRoute("text2img", "图像生成")
@@ -1473,7 +1507,7 @@ function animateAdd(containerId) {
     }, 10);
 }
 
-function animateDel(containerId, stateArray, index, renderFn, callback) {
+function deleteListItem(stateArray, index, renderFn, callback) {
     stateArray.splice(index, 1);
     renderFn();
     callback?.();
@@ -1493,6 +1527,15 @@ function addModel(kind, idx) {
     list[idx].available_models.push(newModel);
     if (!list[idx].model) list[idx].model = newModel;
     input.value = "";
+    isVideo ? renderVideoProviders(idx) : renderProviders(idx);
+    setDirty();
+}
+
+function deleteModel(kind, idx, modelIdx) {
+    const isVideo = kind === "video";
+    const list = isVideo ? state.video_providers : state.providers;
+    const removed = list[idx].available_models.splice(modelIdx, 1)[0];
+    if (list[idx].model === removed) list[idx].model = list[idx].available_models[0] || "";
     isVideo ? renderVideoProviders(idx) : renderProviders(idx);
     setDirty();
 }
@@ -1564,6 +1607,87 @@ function setupEventDelegation() {
         event.returnValue = "";
     });
 
+    const API_CHIP_HANDLERS = {
+        "prov-api": (idx, val) => {
+            state.providers[idx].api_type = val;
+            applyImageProviderDefaults(state.providers[idx]);
+        },
+        "prov-async": (idx, val) => { state.providers[idx].async_image_task = val === "true"; },
+        "prov-ref-mode": (idx, val) => { state.providers[idx].reference_image_mode = val; },
+        "prov-model-select": (idx, val) => { state.providers[idx].model = val; },
+        "vid-api": (idx, val) => { state.video_providers[idx].api_type = val; },
+        "vid-model-select": (idx, val) => { state.video_providers[idx].model = val; }
+    };
+
+    const ACTION_HANDLERS = {
+        "save-config": (btn) => saveConfig(btn),
+        "refresh-usage": () => loadUsageStats(true),
+        "refresh-cache": () => loadCacheStats(true),
+        "clear-cache": (btn) => clearCache(btn),
+        "switch-persona": (_btn, idx) => switchPersona(idx),
+        "add-persona": () => addPersona(),
+        "del-persona": (_btn, idx) => deletePersona(idx),
+        "add-preset": () => {
+            state.presets.push({ name: "", prompt: "" });
+            renderPresets();
+            animateAdd("presets-container");
+            setDirty();
+        },
+        "del-preset": (_btn, idx) => deleteListItem(state.presets, idx, renderPresets),
+        "add-provider": () => {
+            state.providers.push({ id: uniqueProviderId("node_", state.providers), api_type: "openai_image", base_url: "", model: "", available_models: [], api_keys: "", timeout: 60, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0, async_poll_path: "" });
+            renderProviders();
+            renderSelectors();
+            animateAdd("providers-container");
+            setDirty();
+        },
+        "del-provider": (_btn, idx) => deleteListItem(state.providers, idx, renderProviders, renderSelectors),
+        "add-video-provider": () => {
+            state.video_providers.push({ id: uniqueProviderId("video_node_", state.video_providers), api_type: "async_task", base_url: "", model: "", available_models: [], api_keys: "", timeout: 300, default_size: "" });
+            renderVideoProviders();
+            renderSelectors();
+            animateAdd("video-providers-container");
+            setDirty();
+        },
+        "del-video-provider": (_btn, idx) => deleteListItem(state.video_providers, idx, renderVideoProviders, renderSelectors),
+        "del-persona-img": (_btn, idx) => deleteListItem(getActivePersona().persona_ref_image, idx, () => {
+            syncActivePersonaMirror();
+            renderPersonaImages();
+            renderPersonaProfiles();
+        }),
+        "add-prov-model": (_btn, idx) => addModel("image", idx),
+        "add-vid-model": (_btn, idx) => addModel("video", idx),
+        "del-prov-model": (btn, idx) => deleteModel("image", idx, parseInt(btn.getAttribute("data-midx"), 10)),
+        "del-vid-model": (btn, idx) => deleteModel("video", idx, parseInt(btn.getAttribute("data-midx"), 10))
+    };
+
+    const SYNC_INPUT_HANDLERS = {
+        "preset-name": (i, v) => { state.presets[i].name = v; },
+        "preset-prompt": (i, v) => { state.presets[i].prompt = v; },
+        "persona-name": (_i, v) => {
+            getActivePersona().persona_name = v.trim() || "未命名人设";
+            syncActivePersonaMirror();
+            renderPersonaProfiles();
+        },
+        "persona-prompt": (_i, v) => {
+            getActivePersona().persona_base_prompt = v;
+            syncActivePersonaMirror();
+        },
+        "prov-id": (i, v) => { state.providers[i].id = v; },
+        "prov-url": (i, v) => { state.providers[i].base_url = v; },
+        "prov-time": (i, v) => { state.providers[i].timeout = clampNumber(v, 1, 3600, 60, false); },
+        "prov-max-refs": (i, v) => { state.providers[i].max_reference_images = clampNumber(v, 0, 14, 0, true); },
+        "prov-async-timeout": (i, v) => { state.providers[i].async_poll_timeout = clampNumber(v, 0, 3600, 0, false); },
+        "prov-async-poll-path": (i, v) => { state.providers[i].async_poll_path = v.trim(); },
+        "prov-defaults": (i, v) => { state.providers[i].default_params = v.trim(); },
+        "prov-keys": (i, v) => { state.providers[i].api_keys = v; },
+        "vid-id": (i, v) => { state.video_providers[i].id = v; },
+        "vid-url": (i, v) => { state.video_providers[i].base_url = v; },
+        "vid-time": (i, v) => { state.video_providers[i].timeout = clampNumber(v, 1, 3600, 300, false); },
+        "vid-size": (i, v) => { state.video_providers[i].default_size = v.trim(); },
+        "vid-keys": (i, v) => { state.video_providers[i].api_keys = v; }
+    };
+
     document.body.addEventListener("click", (e) => {
         const navItem = e.target.closest(".nav-item");
         if (navItem) {
@@ -1579,7 +1703,7 @@ function setupEventDelegation() {
             }
             const inputId = chip.getAttribute("data-input");
             byId(inputId).value = chip.getAttribute("data-id");
-            document.querySelectorAll(`.selector-chip[data-input="${inputId}"]`).forEach((item) => {
+            chip.parentElement?.querySelectorAll(".selector-chip").forEach((item) => {
                 item.classList.remove("active");
                 item.setAttribute("aria-pressed", "false");
             });
@@ -1595,20 +1719,7 @@ function setupEventDelegation() {
         if (apiChip && !e.target.closest(".chip-del")) {
             const sync = apiChip.getAttribute("data-sync");
             const idx = parseInt(apiChip.getAttribute("data-index"), 10);
-            const val = apiChip.getAttribute("data-val");
-            if (sync === "prov-api") {
-                state.providers[idx].api_type = val;
-                applyImageProviderDefaults(state.providers[idx]);
-            }
-            if (sync === "prov-async") {
-                state.providers[idx].async_image_task = val === "true";
-            }
-            if (sync === "prov-ref-mode") {
-                state.providers[idx].reference_image_mode = val;
-            }
-            if (sync === "vid-api") state.video_providers[idx].api_type = val;
-            if (sync === "prov-model-select") state.providers[idx].model = val;
-            if (sync === "vid-model-select") state.video_providers[idx].model = val;
+            API_CHIP_HANDLERS[sync]?.(idx, apiChip.getAttribute("data-val"));
             sync.startsWith("vid") ? renderVideoProviders(idx) : renderProviders(idx);
             setDirty();
             return;
@@ -1623,78 +1734,7 @@ function setupEventDelegation() {
         if (!btn) return;
         const act = btn.getAttribute("data-action");
         const idx = parseInt(btn.getAttribute("data-index"), 10);
-
-        if (act === "save-config") saveConfig(btn);
-        if (act === "refresh-usage") {
-            loadUsageStats(true);
-            return;
-        }
-        if (act === "refresh-cache") {
-            loadCacheStats(true);
-            return;
-        }
-        if (act === "clear-cache") {
-            clearCache(btn);
-            return;
-        }
-        if (act === "switch-persona") {
-            switchPersona(idx);
-            return;
-        }
-        if (act === "add-persona") {
-            addPersona();
-            return;
-        }
-        if (act === "del-persona") {
-            deletePersona(idx);
-            return;
-        }
-        if (act === "add-preset") {
-            state.presets.push({ name: "", prompt: "" });
-            renderPresets();
-            animateAdd("presets-container");
-            setDirty();
-        }
-        if (act === "del-preset") animateDel("presets-container", state.presets, idx, renderPresets);
-        if (act === "add-provider") {
-            state.providers.push({ id: uniqueProviderId("node_", state.providers), api_type: "openai_image", base_url: "", model: "", available_models: [], api_keys: "", timeout: 60, default_params: "", async_image_task: false, reference_image_mode: "auto", max_reference_images: 0, async_poll_timeout: 0, async_poll_path: "" });
-            renderProviders();
-            renderSelectors();
-            animateAdd("providers-container");
-            setDirty();
-        }
-        if (act === "del-provider") animateDel("providers-container", state.providers, idx, renderProviders, renderSelectors);
-        if (act === "add-video-provider") {
-            state.video_providers.push({ id: uniqueProviderId("video_node_", state.video_providers), api_type: "async_task", base_url: "", model: "", available_models: [], api_keys: "", timeout: 300, default_size: "" });
-            renderVideoProviders();
-            renderSelectors();
-            animateAdd("video-providers-container");
-            setDirty();
-        }
-        if (act === "del-video-provider") animateDel("video-providers-container", state.video_providers, idx, renderVideoProviders, renderSelectors);
-        if (act === "del-persona-img") {
-            animateDel("persona-upload-container", getActivePersona().persona_ref_image, idx, () => {
-                syncActivePersonaMirror();
-                renderPersonaImages();
-                renderPersonaProfiles();
-            });
-        }
-        if (act === "add-prov-model") addModel("image", idx);
-        if (act === "add-vid-model") addModel("video", idx);
-        if (act === "del-prov-model") {
-            const modelIdx = parseInt(btn.getAttribute("data-midx"), 10);
-            const removed = state.providers[idx].available_models.splice(modelIdx, 1)[0];
-            if (state.providers[idx].model === removed) state.providers[idx].model = state.providers[idx].available_models[0] || "";
-            renderProviders(idx);
-            setDirty();
-        }
-        if (act === "del-vid-model") {
-            const modelIdx = parseInt(btn.getAttribute("data-midx"), 10);
-            const removed = state.video_providers[idx].available_models.splice(modelIdx, 1)[0];
-            if (state.video_providers[idx].model === removed) state.video_providers[idx].model = state.video_providers[idx].available_models[0] || "";
-            renderVideoProviders(idx);
-            setDirty();
-        }
+        ACTION_HANDLERS[act]?.(btn, idx);
     });
 
     document.body.addEventListener("input", (e) => {
@@ -1705,39 +1745,7 @@ function setupEventDelegation() {
         }
         const s = input.getAttribute("data-sync");
         const i = parseInt(input.getAttribute("data-index"), 10);
-        const v = input.value;
-        if (s === "preset-name") state.presets[i].name = v;
-        if (s === "preset-prompt") state.presets[i].prompt = v;
-        if (s === "persona-name") {
-            getActivePersona().persona_name = v.trim() || "未命名人设";
-            syncActivePersonaMirror();
-            renderPersonaProfiles();
-        }
-        if (s === "persona-prompt") {
-            getActivePersona().persona_base_prompt = v;
-            syncActivePersonaMirror();
-        }
-        if (s === "prov-id") state.providers[i].id = v;
-        if (s === "prov-url") state.providers[i].base_url = v;
-        if (s === "prov-time") state.providers[i].timeout = Math.min(3600, Math.max(1, parseFloat(v) || 60));
-        if (s === "prov-max-refs") {
-            const parsed = parseInt(v, 10);
-            state.providers[i].max_reference_images = Number.isFinite(parsed) ? Math.min(14, Math.max(0, parsed)) : 0;
-        }
-        if (s === "prov-async-timeout") {
-            const parsed = parseFloat(v);
-            state.providers[i].async_poll_timeout = Number.isFinite(parsed) ? Math.min(3600, Math.max(0, parsed)) : 0;
-        }
-        if (s === "prov-async-poll-path") {
-            state.providers[i].async_poll_path = v.trim();
-        }
-        if (s === "prov-defaults") state.providers[i].default_params = v.trim();
-        if (s === "prov-keys") state.providers[i].api_keys = v;
-        if (s === "vid-id") state.video_providers[i].id = v;
-        if (s === "vid-url") state.video_providers[i].base_url = v;
-        if (s === "vid-time") state.video_providers[i].timeout = Math.min(3600, Math.max(1, parseFloat(v) || 300));
-        if (s === "vid-size") state.video_providers[i].default_size = v.trim();
-        if (s === "vid-keys") state.video_providers[i].api_keys = v;
+        SYNC_INPUT_HANDLERS[s]?.(i, input.value);
         setDirty();
     });
 
@@ -1751,16 +1759,19 @@ function setupEventDelegation() {
         if (input.hasAttribute("data-sync") && ["prov-id", "vid-id"].includes(input.getAttribute("data-sync"))) {
             renderSelectors();
         }
-        setDirty();
+        if (input.tagName === "SELECT" || (input.tagName === "INPUT" && ["checkbox", "radio"].includes(input.type))) {
+            setDirty();
+        }
     });
 
     document.body.addEventListener("toggle", (e) => {
         const panel = e.target;
         if (!panel || !panel.hasAttribute || !panel.hasAttribute("data-advanced-panel")) return;
         const idx = parseInt(panel.getAttribute("data-advanced-panel"), 10);
-        if (!Number.isFinite(idx)) return;
-        if (panel.open) expandedAdvancedProviders.add(idx);
-        else expandedAdvancedProviders.delete(idx);
+        const provider = Number.isFinite(idx) ? state.providers[idx] : null;
+        if (!provider) return;
+        if (panel.open) expandedAdvancedProviders.add(provider);
+        else expandedAdvancedProviders.delete(provider);
         const titleSpan = panel.querySelector("summary > span:first-child");
         if (titleSpan) titleSpan.textContent = `${panel.open ? "▾" : "▸"} 异步任务与参考图高级选项`;
     }, true);
@@ -1834,7 +1845,7 @@ async function saveConfig(btn) {
     const originalText = btn.textContent;
     btn.textContent = "保存中...";
     try {
-        const payload = structuredClone(buildPayload(false));
+        const payload = structuredClone(buildPayload());
         const submittedRevision = editRevision;
         const res = await bridge.apiPost("save_config", payload);
         if (res?.success) {
@@ -1942,8 +1953,8 @@ async function init() {
         state.persona_config = { ...(rawConfig.persona_config || {}), ...normalizePersonaProfiles(pers) };
 
         state.optimizer_config = { ...(rawConfig.optimizer_config || {}) };
-        state.optimizer_config.enable_optimizer = deepFind(opt, ["enable_optimizer"], true);
-        state.optimizer_config.use_astrbot_provider = deepFind(opt, ["use_astrbot_provider"], false);
+        state.optimizer_config.enable_optimizer = normalizeBool(deepFind(opt, ["enable_optimizer"], true));
+        state.optimizer_config.use_astrbot_provider = normalizeBool(deepFind(opt, ["use_astrbot_provider"], false));
         state.optimizer_config.optimizer_style = deepFind(opt, ["optimizer_style"], "手机日常原生感");
         state.optimizer_config.chain_optimizer = deepFind(opt, ["chain_optimizer"], "node_1");
         state.optimizer_config.optimizer_model = deepFind(opt, ["optimizer_model"], "gpt-4o-mini");
@@ -1951,56 +1962,42 @@ async function init() {
         state.optimizer_config.max_batch_count = parseInt(deepFind(opt, ["max_batch_count"], 0), 10) || 0;
         state.optimizer_config.optimizer_custom_prompt = deepFind(opt, ["optimizer_custom_prompt"]);
 
-        state.presets = (rawConfig.presets || []).map(parsePreset);
-        state.providers = (rawConfig.providers || []).map((p) => {
+        const normalizeProviderItem = (p, isVideo) => {
             const availableModels = normalizeModelList(p.available_models?.length ? p.available_models : (p.model || p["模型名称"] || ""));
             const model = p.model && !String(p.model).includes(",") ? p.model : (availableModels[0] || "");
-            const adv = (p.advanced_options && typeof p.advanced_options === "object") ? p.advanced_options : {};
-            const rawAsyncTask = ("async_image_task" in adv) ? adv.async_image_task : p.async_image_task;
-            const rawRefMode = ("reference_image_mode" in adv) ? adv.reference_image_mode : p.reference_image_mode;
-            const rawMaxRefs = ("max_reference_images" in adv) ? adv.max_reference_images : p.max_reference_images;
-            const rawAsyncTimeout = ("async_poll_timeout" in adv) ? adv.async_poll_timeout : p.async_poll_timeout;
-            const rawAsyncPollPath = ("async_poll_path" in adv) ? adv.async_poll_path : p.async_poll_path;
-            return {
+            const base = {
                 ...p,
                 id: p.id || p["节点ID"] || "",
-                api_type: p.api_type || p["接口模式"] || "openai_image",
-                base_url: p.base_url ?? p["接口地址 (需含/v1)"] ?? "",
+                api_type: p.api_type || p["接口模式"] || (isVideo ? "async_task" : "openai_image"),
+                base_url: p.base_url ?? (isVideo ? p["接口地址 (需含/v1或/v2)"] : undefined) ?? p["接口地址 (需含/v1)"] ?? "",
                 model,
                 available_models: availableModels,
-                timeout: p.timeout || p["超时时间(秒)"] || 60,
+                timeout: p.timeout || p["超时时间(秒)"] || (isVideo ? 300 : 60),
                 default_size: String(p.default_size ?? p.default_resolution ?? "").trim(),
+                api_keys: normalizeTextAreaKeys(p.api_keys ?? p["API密钥"] ?? "")
+            };
+            if (isVideo) return base;
+            return {
+                ...base,
                 default_params: String(p.default_params ?? "").trim(),
-                async_image_task: normalizeBool(rawAsyncTask),
-                reference_image_mode: ["auto", "url_upload", "multipart"].includes(String(rawRefMode || "").trim().toLowerCase())
-                    ? String(rawRefMode).trim().toLowerCase()
-                    : "auto",
-                max_reference_images: Math.min(14, Math.max(0, parseInt(rawMaxRefs ?? 0, 10) || 0)),
-                async_poll_timeout: Math.min(3600, Math.max(0, parseFloat(rawAsyncTimeout ?? 0) || 0)),
-                async_poll_path: String(rawAsyncPollPath ?? "").trim(),
-                api_keys: normalizeTextAreaKeys(p.api_keys ?? p["API密钥"] ?? "")
+                ...normalizeAdvancedOptions(p)
             };
-        });
+        };
 
-        state.video_providers = (rawConfig.video_providers || []).map((p) => {
-            const availableModels = normalizeModelList(p.available_models?.length ? p.available_models : (p.model || p["模型名称"] || ""));
-            const model = p.model && !String(p.model).includes(",") ? p.model : (availableModels[0] || "");
-            return {
-                ...p,
-                id: p.id || p["节点ID"] || "",
-                api_type: p.api_type || p["接口模式"] || "async_task",
-                base_url: p.base_url ?? p["接口地址 (需含/v1或/v2)"] ?? p["接口地址 (需含/v1)"] ?? "",
-                model,
-                available_models: availableModels,
-                timeout: p.timeout || p["超时时间(秒)"] || 300,
-                default_size: String(p.default_size ?? p.default_resolution ?? "").trim(),
-                api_keys: normalizeTextAreaKeys(p.api_keys ?? p["API密钥"] ?? "")
-            };
-        });
+        state.presets = (rawConfig.presets || []).map(parsePreset);
+        state.providers = (rawConfig.providers || []).map((p) => normalizeProviderItem(p, false));
+        state.video_providers = (rawConfig.video_providers || []).map((p) => normalizeProviderItem(p, true));
 
         state.verbose_report = normalizeBool(rawConfig.verbose_report);
         state.show_generation_time = normalizeBool(rawConfig.show_generation_time);
         state.show_request_model = normalizeBool(rawConfig.show_request_model);
+        state.send_large_image_as_file = rawConfig.send_large_image_as_file === undefined
+            ? true
+            : normalizeBool(rawConfig.send_large_image_as_file);
+        const rawLargeThreshold = parseInt(rawConfig.large_image_file_threshold_mb ?? DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB, 10);
+        state.large_image_file_threshold_mb = Number.isFinite(rawLargeThreshold) && rawLargeThreshold > 0
+            ? rawLargeThreshold
+            : DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB;
 
         bindBasicFields();
         renderSelectors();
@@ -2012,20 +2009,18 @@ async function init() {
         renderUsageStats();
         renderCacheStats();
         setupEventDelegation();
-        updateMetrics();
         initialized = true;
+        updateMetrics();
         document.querySelector('[data-action="save-config"]').disabled = false;
         setDirty(false);
         notifyRender(byId(activeTabId));
         content?.setAttribute("aria-busy", "false");
         pageStatus?.querySelector("strong")?.replaceChildren(window.AstrBotPluginPage ? "已连接" : "本地预览");
-        document.body.classList.remove("is-loading");
     } catch (error) {
         console.error(error);
         content?.setAttribute("aria-busy", "false");
         pageStatus?.querySelector("strong")?.replaceChildren("连接失败");
         byId("save-state").textContent = "配置未加载，不能保存";
-        document.body.classList.remove("is-loading");
         showToast("配置页初始化失败，请刷新后重试", "error");
     }
 }
