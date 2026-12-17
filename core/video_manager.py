@@ -1,13 +1,10 @@
 """视频任务后台渲染与轮询引擎。"""
 import asyncio
-import base64
-import binascii
 import math
-import os
 import re
 import time
 from typing import Any, Dict, List, Optional
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import aiohttp
 from astrbot.api import logger
@@ -16,22 +13,22 @@ from astrbot.api.message_components import Plain, Video
 
 from ..models import PluginConfig, ProviderConfig
 from ..providers.base import (
-    MAX_REFERENCE_IMAGE_BYTES,
-    _validate_image_payload,
     _validate_remote_reference_url,
     build_chat_completions_endpoint,
     build_video_generations_endpoint,
+    encode_image_bytes_to_data_url,
     extract_error_message,
     filter_provider_api_kwargs,
-    guess_image_content_type,
     next_api_key,
+    normalize_base_url,
+    read_reference_image_bytes,
     read_response_text_limited,
     summarize_payload_json_for_log,
 )
 
 
-REFERENCE_IMAGE_CHUNK_BYTES = 64 * 1024
 VIDEO_POLL_INTERVAL_SECONDS = 10.0
+_VIDEO_URL_RE = re.compile(r"(https?://[^\s\]\)\"']+)")
 
 
 class VideoTaskError(Exception):
@@ -60,14 +57,14 @@ class VideoManager:
         return self.config.video_providers[:1] if self.config.video_providers else []
 
     def _get_api_key(self, provider: ProviderConfig) -> str:
-        scope = f"video:{provider.api_type}:{provider.base_url}"
+        scope = f"video:{provider.api_type}:{normalize_base_url(provider.base_url)}"
         api_key = next_api_key(provider.id, provider.api_keys, scope=scope)
         if not api_key:
             raise VideoTaskError(f"视频节点 {provider.id} 未配置 API Key。")
         return api_key
 
     def _extract_url(self, text: str) -> str:
-        match = re.search(r"(https?://[^\s\]\)\"']+)", text or "")
+        match = _VIDEO_URL_RE.search(text or "")
         if not match:
             return ""
         candidate = match.group(1).rstrip(".,;:!?，。；：！？>")
@@ -76,20 +73,13 @@ class VideoManager:
             return ""
         return candidate
 
-    def _chat_endpoint(self, base_url: str) -> str:
-        return build_chat_completions_endpoint(base_url)
-
-    def _format_elapsed(self, elapsed_seconds: float) -> str:
-        seconds = max(0.0, float(elapsed_seconds or 0.0))
-        return f"{seconds:.1f}s"
-
     def _safe_error_text(self, value: Any) -> str:
         return extract_error_message(str(value or "")) or "未知错误"
 
     def _build_success_text(self, elapsed_seconds: float, model: str, include_metadata: bool = True) -> str:
         lines = ["🎬 当当当！你要求的视频渲染完成啦："]
         if include_metadata and getattr(self.config, "show_generation_time", False):
-            lines.append(f"⏱️ 生成耗时：{self._format_elapsed(elapsed_seconds)}")
+            lines.append(f"⏱️ 生成耗时：{max(0.0, float(elapsed_seconds or 0.0)):.1f}s")
         if include_metadata and getattr(self.config, "show_request_model", False) and str(model or "").strip():
             lines.append(f"🤖 请求模型：{str(model).strip()}")
         return "\n".join(lines) + "\n"
@@ -116,97 +106,13 @@ class VideoManager:
 
     async def _encode_image_to_base64(self, image_ref: str, session: aiohttp.ClientSession) -> str:
         try:
-            content_type = ""
-            if image_ref.startswith("data:image"):
-                header, separator, encoded = image_ref.partition(",")
-                if not separator or ";base64" not in header.lower():
-                    raise VideoTaskError("视频参考图 Data URL 格式无效。")
-                compact_encoded = "".join(encoded.split())
-                max_encoded_length = ((MAX_REFERENCE_IMAGE_BYTES + 2) // 3) * 4
-                if len(compact_encoded) > max_encoded_length:
-                    raise VideoTaskError(
-                        f"视频参考图超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MB 大小上限。"
-                    )
-                try:
-                    decoded = base64.b64decode(compact_encoded, validate=True)
-                except (binascii.Error, ValueError) as exc:
-                    raise VideoTaskError("视频参考图 Data URL 的 Base64 数据无效。") from exc
-                if len(decoded) > MAX_REFERENCE_IMAGE_BYTES:
-                    raise VideoTaskError(
-                        f"视频参考图超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MB 大小上限。"
-                    )
-                mime_type = header[5:].split(";", 1)[0].strip() or "image/png"
-                _validate_image_payload(decoded, mime_type, "data URL")
-                return image_ref
-            if image_ref.lower().startswith(("http://", "https://")):
-                logger.info("📥 正在下载视频参考图并转码 Base64...")
-                headers = {"User-Agent": "Mozilla/5.0"}
-                current_url = image_ref
-                for redirect_count in range(4):
-                    await asyncio.to_thread(_validate_remote_reference_url, current_url)
-                    async with session.get(
-                        current_url,
-                        headers=headers,
-                        timeout=15,
-                        allow_redirects=False,
-                    ) as response:
-                        if 300 <= response.status < 400:
-                            location = str(response.headers.get("Location", "") or "").strip()
-                            if not location or redirect_count >= 3:
-                                raise VideoTaskError("视频参考图重定向次数过多或缺少目标地址")
-                            current_url = urljoin(current_url, location)
-                            continue
-                        if response.status != 200:
-                            raise VideoTaskError(f"视频参考图下载失败，状态码: {response.status}")
-                        response_headers = getattr(response, "headers", {}) or {}
-                        content_length = response_headers.get("Content-Length", "")
-                        if content_length:
-                            try:
-                                if int(content_length) > MAX_REFERENCE_IMAGE_BYTES:
-                                    raise VideoTaskError(
-                                        f"视频参考图超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MB 大小上限。"
-                                    )
-                            except ValueError:
-                                pass
-                        response_content = getattr(response, "content", None)
-                        if response_content is not None and hasattr(response_content, "iter_chunked"):
-                            chunks = bytearray()
-                            async for chunk in response_content.iter_chunked(REFERENCE_IMAGE_CHUNK_BYTES):
-                                if len(chunks) + len(chunk) > MAX_REFERENCE_IMAGE_BYTES:
-                                    raise VideoTaskError(
-                                        f"视频参考图超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MB 大小上限。"
-                                    )
-                                chunks.extend(chunk)
-                            image_bytes = bytes(chunks)
-                        else:
-                            image_bytes = await response.read()
-                            if len(image_bytes) > MAX_REFERENCE_IMAGE_BYTES:
-                                raise VideoTaskError(
-                                    f"视频参考图超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MB 大小上限。"
-                                )
-                        content_type = guess_image_content_type(current_url, response_headers.get("Content-Type", ""))
-                        _validate_image_payload(image_bytes, content_type, current_url)
-                        break
-                else:
-                    raise VideoTaskError("视频参考图重定向次数过多")
-            elif os.path.exists(image_ref):
-                if os.path.islink(image_ref):
-                    raise VideoTaskError("视频参考图不允许使用符号链接")
-                if os.path.getsize(image_ref) > MAX_REFERENCE_IMAGE_BYTES:
-                    raise VideoTaskError(
-                        f"视频参考图超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MB 大小上限。"
-                    )
-                with open(image_ref, "rb") as file:
-                    image_bytes = file.read()
-                if len(image_bytes) > MAX_REFERENCE_IMAGE_BYTES:
-                    raise VideoTaskError(
-                        f"视频参考图超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MB 大小上限。"
-                    )
-                content_type = guess_image_content_type(image_ref)
-                _validate_image_payload(image_bytes, content_type, image_ref)
-            else:
-                raise VideoTaskError(f"视频参考图不存在: {image_ref}")
-            return f"data:{content_type};base64," + base64.b64encode(image_bytes).decode("utf-8")
+            image_bytes, content_type = await read_reference_image_bytes(
+                image_ref,
+                session,
+                url_validator=_validate_remote_reference_url,
+                log_prefix="📥 [视频]",
+            )
+            return encode_image_bytes_to_data_url(image_bytes, content_type)
         except asyncio.CancelledError:
             raise
         except VideoTaskError:
@@ -369,6 +275,49 @@ class VideoManager:
             )
         return ""
 
+    async def _post_json(
+        self,
+        session: aiohttp.ClientSession,
+        endpoint: str,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+        *,
+        timeout_seconds: float,
+        label: str,
+    ) -> Dict[str, Any]:
+        async with session.post(
+            endpoint,
+            headers=headers,
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+        ) as response:
+            if response.status >= 400:
+                raise VideoTaskError(await self._read_error(response))
+            data = await response.json()
+        if not isinstance(data, dict):
+            raise VideoTaskError(f"{label}返回的 JSON 不是对象。")
+        return data
+
+    async def _send_plain_notice(
+        self,
+        event: AstrMessageEvent,
+        text: str,
+        *,
+        cancel_label: str,
+        fail_label: str,
+        reraise_on_error: bool = False,
+    ) -> None:
+        try:
+            await event.send(event.plain_result(text))
+        except asyncio.CancelledError:
+            logger.warning(f"⚠️ [后台任务] 视频任务在发送{cancel_label}时被取消。")
+            raise
+        except Exception as send_exc:
+            if reraise_on_error:
+                logger.error(f"⚠️ 无法将{fail_label}发送回聊天界面: {send_exc}", exc_info=True)
+                raise
+            logger.error(f"⚠️ 无法将{fail_label}发送回聊天界面: {self._safe_error_text(send_exc)}")
+
     async def _fetch_video_from_api(
         self,
         provider: ProviderConfig,
@@ -393,10 +342,10 @@ class VideoManager:
         base_url = provider.base_url.rstrip("/")
         api_type = str(provider.api_type).strip()
         endpoint = build_video_generations_endpoint(base_url)
-        b64_images = []
-        for image_url in image_urls:
-            b64_image = await self._encode_image_to_base64(image_url, session)
-            b64_images.append(b64_image)
+        b64_images = [
+            await self._encode_image_to_base64(image_url, session)
+            for image_url in image_urls
+        ]
 
         if api_type.startswith("async_task"):
             payload = {"model": provider.model, "prompt": prompt}
@@ -405,26 +354,19 @@ class VideoManager:
             payload.update(api_kwargs)
 
             logger.info(f"🎬 [Async Task 模式] 提交视频任务至: {endpoint}")
-            async with session.post(
-                endpoint,
-                headers=headers,
-                json=payload,
-                timeout=min(30.0, max(1.0, provider_timeout)),
-            ) as response:
-                if response.status >= 400:
-                    raise VideoTaskError(await self._read_error(response))
-                data = await response.json()
-            if not isinstance(data, dict):
-                raise VideoTaskError("提交接口返回的 JSON 不是对象。")
-
+            data = await self._post_json(
+                session, endpoint, headers, payload,
+                timeout_seconds=min(30.0, max(1.0, provider_timeout)),
+                label="提交接口",
+            )
             task_id = data.get("id") or data.get("task_id")
             if not task_id and isinstance(data.get("data"), dict):
                 task_id = data["data"].get("task_id") or data["data"].get("id")
             if not task_id:
-                    raise VideoTaskError(
-                        "提交成功但未找到任务 ID。API 返回摘要: "
-                        + summarize_payload_json_for_log(data, max_string_length=500)
-                    )
+                raise VideoTaskError(
+                    "提交成功但未找到任务 ID。API 返回摘要: "
+                    + summarize_payload_json_for_log(data, max_string_length=500)
+                )
 
             logger.info(f"✅ 任务提交成功，获得 Task ID: {task_id}，即将进入轮询。")
             return await self._poll_task_result(provider, str(task_id), session, api_key=api_key)
@@ -437,12 +379,11 @@ class VideoManager:
             payload.update(api_kwargs)
 
             logger.info(f"🎬 [Sync 模式] 阻塞请求视频至: {endpoint}")
-            async with session.post(endpoint, headers=headers, json=payload, timeout=provider_timeout) as response:
-                if response.status >= 400:
-                    raise VideoTaskError(await self._read_error(response))
-                data = await response.json()
-            if not isinstance(data, dict):
-                raise VideoTaskError("同步接口返回的 JSON 不是对象。")
+            data = await self._post_json(
+                session, endpoint, headers, payload,
+                timeout_seconds=provider_timeout,
+                label="同步接口",
+            )
             video_url = self._extract_video_url(data)
             if video_url:
                 return video_url
@@ -452,7 +393,7 @@ class VideoManager:
             )
 
         if api_type.startswith("openai_chat"):
-            endpoint = self._chat_endpoint(base_url)
+            endpoint = build_chat_completions_endpoint(base_url)
             content = [{"type": "text", "text": prompt}]
             for b64_image in b64_images:
                 content.append({"type": "image_url", "image_url": {"url": b64_image}})
@@ -460,12 +401,11 @@ class VideoManager:
             payload.update(api_kwargs)
 
             logger.info(f"🎬 [Chat 模式] 请求视频至: {endpoint}")
-            async with session.post(endpoint, headers=headers, json=payload, timeout=provider_timeout) as response:
-                if response.status >= 400:
-                    raise VideoTaskError(await self._read_error(response))
-                data = await response.json()
-            if not isinstance(data, dict):
-                raise VideoTaskError("Chat 接口返回的 JSON 不是对象。")
+            data = await self._post_json(
+                session, endpoint, headers, payload,
+                timeout_seconds=provider_timeout,
+                label="Chat 接口",
+            )
             if data.get("choices"):
                 raw_content = data["choices"][0].get("message", {}).get("content", "")
                 return self._extract_url(str(raw_content))
@@ -486,14 +426,13 @@ class VideoManager:
         start_time = time.perf_counter()
         providers = self._get_video_provider_chain()
         if not providers:
-            try:
-                await event.send(event.plain_result("❌ 抱歉，管理员尚未配置可用的视频渲染节点。"))
-            except asyncio.CancelledError:
-                logger.warning("⚠️ [后台任务] 视频任务在发送未配置提示时被取消。")
-                raise
-            except Exception as send_exc:
-                logger.error(f"⚠️ 无法将未配置提示发送回聊天界面: {send_exc}", exc_info=True)
-                raise
+            await self._send_plain_notice(
+                event,
+                "❌ 抱歉，管理员尚未配置可用的视频渲染节点。",
+                cancel_label="未配置提示",
+                fail_label="未配置提示",
+                reraise_on_error=True,
+            )
             return
 
         last_error = ""
@@ -508,16 +447,11 @@ class VideoManager:
                             raise VideoTaskError("API 没有返回有效视频链接。")
                     except asyncio.CancelledError:
                         raise
-                    except VideoTaskError as exc:
+                    except (VideoTaskError, aiohttp.ClientError, TimeoutError, ValueError) as exc:
                         safe_error = self._safe_error_text(exc)
                         last_error = f"{provider.id}: {safe_error}"
-                        logger.error(f"❌ [视频链路] 节点 [{provider.id}] 失败: {safe_error}")
-                        if index < len(providers):
-                            logger.warning("🔄 正在切换到下一个视频备用节点...")
-                    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-                        safe_error = self._safe_error_text(exc)
-                        last_error = f"{provider.id}: {safe_error}"
-                        logger.error(f"❌ [视频链路] 节点 [{provider.id}] 请求或响应异常: {safe_error}")
+                        kind = "失败" if isinstance(exc, VideoTaskError) else "请求或响应异常"
+                        logger.error(f"❌ [视频链路] 节点 [{provider.id}] {kind}: {safe_error}")
                         if index < len(providers):
                             logger.warning("🔄 正在切换到下一个视频备用节点...")
                     else:
@@ -549,20 +483,14 @@ class VideoManager:
         except VideoTaskError as exc:
             safe_error = self._safe_error_text(exc)
             logger.error(f"❌ [后台任务] 视频生成失败: {safe_error}")
-            try:
-                await event.send(event.plain_result(f"❌ 视频生成失败: {safe_error}"))
-            except asyncio.CancelledError:
-                logger.warning("⚠️ [后台任务] 视频任务在发送失败提示时被取消。")
-                raise
-            except Exception as send_exc:
-                logger.error(f"⚠️ 无法将失败消息发送回聊天界面: {self._safe_error_text(send_exc)}")
+            await self._send_plain_notice(
+                event, f"❌ 视频生成失败: {safe_error}",
+                cancel_label="失败提示", fail_label="失败消息",
+            )
         except Exception as exc:
             safe_error = self._safe_error_text(exc)
             logger.error(f"❌ [后台任务] 渲染引擎发生异常: {safe_error}")
-            try:
-                await event.send(event.plain_result(f"❌ 后台视频渲染引擎发生错误：{safe_error}"))
-            except asyncio.CancelledError:
-                logger.warning("⚠️ [后台任务] 视频任务在发送引擎错误提示时被取消。")
-                raise
-            except Exception as send_exc:
-                logger.error(f"⚠️ 无法将失败消息发送回聊天界面: {self._safe_error_text(send_exc)}")
+            await self._send_plain_notice(
+                event, f"❌ 后台视频渲染引擎发生错误：{safe_error}",
+                cancel_label="引擎错误提示", fail_label="失败消息",
+            )

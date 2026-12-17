@@ -1,9 +1,8 @@
 """AstrBot 万象画卷插件常量。"""
 
-# API 超时配置
-API_TIMEOUT_DEFAULT = 60.0
-API_TIMEOUT_SLOW = 120.0
+# 全局媒体与批量限制
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+DEFAULT_LARGE_IMAGE_FILE_THRESHOLD_MB = 25
 DEFAULT_BATCH_LIMIT = 10
 MAX_BATCH_LIMIT = DEFAULT_BATCH_LIMIT
 DEFAULT_OPTIMIZER_MODEL = "gpt-4o-mini"
@@ -13,6 +12,7 @@ OPTIMIZER_STYLE_OPTIONS = (
     "自拍专用极致真实",
     "电影级光影大片",
     "日系插画大师",
+    "日系插画+真实背景",
     "3D 潮玩盲盒",
     "自定义模式",
 )
@@ -36,4 +36,3 @@ class MessageEmoji:
     SUCCESS = "✅"
     WARNING = "⚠️"
     INFO = "ℹ️"
-    PAINTING = "🎨"

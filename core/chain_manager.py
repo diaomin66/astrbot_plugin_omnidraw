@@ -9,6 +9,7 @@ from astrbot.api import logger
 from ..constants import APIType
 from ..models import PluginConfig
 from ..providers import create_provider
+from ..providers.base import AsyncTaskAcceptedError
 from .image_options import is_gif_request, normalize_gif_options, provider_supports_gif
 from .default_params import parse_default_params
 
@@ -55,7 +56,11 @@ class ChainManager:
         defaults = parse_default_params(getattr(provider_config, "default_params", ""))
 
         def _explicit(key: str) -> bool:
-            return bool(str(request_kwargs.get(key, "") or "").strip())
+            target = key.casefold()
+            return any(
+                str(k).casefold() == target and bool(str(v or "").strip())
+                for k, v in request_kwargs.items()
+            )
 
         # size 只走这一处：无论是否生效都要从自由参数串里取走，避免后面当成自定义参数再透传一次。
         default_size = str(
@@ -90,43 +95,24 @@ class ChainManager:
     def _default_injected_params(self, provider_config: Any, kwargs: Any) -> Dict[str, str]:
         """该节点会为本次请求补上的默认档位（只含调用方没显式传的键）。"""
         merged = self._apply_provider_defaults(provider_config, kwargs)
-        explicit = dict(kwargs or {})
+        explicit = {
+            str(key).casefold()
+            for key, value in dict(kwargs or {}).items()
+            if str(value or "").strip()
+        }
         return {
             str(key): str(value)
             for key, value in merged.items()
-            if key not in explicit and str(value or "").strip()
+            if str(key).casefold() not in explicit and str(value or "").strip()
         }
 
-    def preview_provider_defaults(self, chain_name: str, kwargs: Any) -> Dict[str, str]:
-        """预演链路首个可用节点会注入的默认参数，供生成前的提示消息计数。
-
-        规则与 _apply_provider_defaults 一致；若首个节点失败切到备用节点，
-        最终生效值可能不同，这里只用于「附加参数」的提前展示。
-        """
-        kwargs = normalize_gif_options(kwargs)
-        gif_requested = is_gif_request(kwargs)
-        for provider_id in self.config.chains.get(chain_name) or []:
-            provider_id = str(provider_id).strip()
-            if not provider_id:
-                continue
-            provider_config = self.config.get_provider(provider_id)
-            if not provider_config:
-                continue
-            if gif_requested and not provider_supports_gif(provider_config):
-                continue
-            if (
-                (not provider_config.base_url or not provider_config.model)
-                and provider_config.api_type != APIType.GEMINI_OFFICIAL
-            ):
-                continue
-            if not provider_config.has_api_key:
-                continue
-            return self._default_injected_params(provider_config, kwargs)
-        return {}
-
-    async def run_chain_with_metadata(self, chain_name: str, prompt: str, **kwargs: Any) -> ChainRunResult:
-        kwargs = normalize_gif_options(kwargs)
-        gif_requested = is_gif_request(kwargs)
+    def _collect_eligible_providers(
+        self,
+        chain_name: str,
+        *,
+        gif_requested: bool,
+        log_skips: bool = False,
+    ) -> tuple[list[tuple[str, Any]], list[str], bool]:
         raw_chain = self.config.chains.get(chain_name)
         chain = []
         seen = set()
@@ -136,33 +122,65 @@ class ChainManager:
                 seen.add(provider_id)
                 chain.append(provider_id)
         if not chain:
-            raise ValueError(f"未找到链路配置: {chain_name}")
+            return [], [], False
 
-        last_error = None
-        skipped_errors = []
-        start_time = time.perf_counter()
-
+        eligible: list[tuple[str, Any]] = []
+        skipped_errors: list[str] = []
         for provider_id in chain:
             provider_config = self.config.get_provider(provider_id)
             if not provider_config:
                 skipped_errors.append(f"{provider_id}: 节点不存在")
-                logger.warning(f"⚠️ 链路 [{chain_name}] 中的节点 [{provider_id}] 不存在。")
+                if log_skips:
+                    logger.warning(f"⚠️ 链路 [{chain_name}] 中的节点 [{provider_id}] 不存在。")
                 continue
             if gif_requested and not provider_supports_gif(provider_config):
                 skipped_errors.append(f"{provider_id}: GIF 需要 gpt-image-2.6-sunburst/flare 的 Images API 节点")
-                logger.warning(f"GIF 链路跳过不支持动图的节点 [{provider_id}]，不会降级为静态图。")
+                if log_skips:
+                    logger.warning(f"GIF 链路跳过不支持动图的节点 [{provider_id}]，不会降级为静态图。")
                 continue
             if (
                 (not provider_config.base_url or not provider_config.model)
                 and provider_config.api_type != APIType.GEMINI_OFFICIAL
             ):
                 skipped_errors.append(f"{provider_id}: 缺少接口地址或模型")
-                logger.warning(f"⚠️ 链路 [{chain_name}] 中的节点 [{provider_id}] 缺少接口地址或模型。")
+                if log_skips:
+                    logger.warning(f"⚠️ 链路 [{chain_name}] 中的节点 [{provider_id}] 缺少接口地址或模型。")
                 continue
             if not provider_config.has_api_key:
                 skipped_errors.append(f"{provider_id}: 未配置 API Key")
-                logger.warning(f"⚠️ 链路 [{chain_name}] 中的节点 [{provider_id}] 未配置 API Key。")
+                if log_skips:
+                    logger.warning(f"⚠️ 链路 [{chain_name}] 中的节点 [{provider_id}] 未配置 API Key。")
                 continue
+            eligible.append((provider_id, provider_config))
+        return eligible, skipped_errors, True
+
+    def preview_provider_defaults(self, chain_name: str, kwargs: Any) -> Dict[str, str]:
+        """预演链路首个可用节点会注入的默认参数，供生成前的提示消息计数。
+
+        规则与 _apply_provider_defaults 一致；若首个节点失败切到备用节点，
+        最终生效值可能不同，这里只用于「附加参数」的提前展示。
+        """
+        kwargs = normalize_gif_options(kwargs)
+        eligible, _, _ = self._collect_eligible_providers(
+            chain_name, gif_requested=is_gif_request(kwargs), log_skips=False
+        )
+        if not eligible:
+            return {}
+        return self._default_injected_params(eligible[0][1], kwargs)
+
+    async def run_chain_with_metadata(self, chain_name: str, prompt: str, **kwargs: Any) -> ChainRunResult:
+        kwargs = normalize_gif_options(kwargs)
+        gif_requested = is_gif_request(kwargs)
+        eligible, skipped_errors, has_chain = self._collect_eligible_providers(
+            chain_name, gif_requested=gif_requested, log_skips=True
+        )
+        if not has_chain:
+            raise ValueError(f"未找到链路配置: {chain_name}")
+
+        last_error = None
+        start_time = time.perf_counter()
+
+        for provider_id, provider_config in eligible:
 
             logger.info(f"🚀 [Chain] 正在将任务交由节点 [{provider_id}] 处理...")
             try:
@@ -180,6 +198,13 @@ class ChainManager:
                     elapsed_seconds=time.perf_counter() - start_time,
                     output_format="gif" if gif_requested else "",
                 )
+
+            except AsyncTaskAcceptedError as e:
+                logger.error(
+                    f"❌ [Chain] 节点 [{provider_id}] 异步任务已受理 (task_id={e.task_id}) 但未完成，"
+                    f"为避免重复提交与计费，不切换备用节点: {e}"
+                )
+                raise
 
             except Exception as e:
                 # 增强日志捕获

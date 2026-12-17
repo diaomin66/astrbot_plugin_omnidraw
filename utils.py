@@ -54,16 +54,58 @@ def guess_image_content_type(source: str, content_type: str = "", fallback: str 
     return guessed if guessed.startswith("image/") else fallback
 
 
+IMAGE_MIME_TO_KIND = {
+    "image/png": "png",
+    "image/x-png": "png",
+    "image/jpeg": "jpeg",
+    "image/jpg": "jpeg",
+    "image/pjpeg": "jpeg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/bmp": "bmp",
+    "image/x-ms-bmp": "bmp",
+    "image/tiff": "tiff",
+    "image/x-tiff": "tiff",
+    "image/avif": "avif",
+}
+
+IMAGE_KIND_TO_EXTENSION = {
+    "png": ".png",
+    "jpeg": ".jpg",
+    "webp": ".webp",
+    "gif": ".gif",
+    "bmp": ".bmp",
+    "tiff": ".tiff",
+    "avif": ".avif",
+}
+
+
+def detect_image_kind(header: bytes) -> str:
+    """Sniff canonical image format name from leading magic bytes."""
+    if not header:
+        return ""
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(header) >= 12 and header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return "webp"
+    if header.startswith(b"BM"):
+        return "bmp"
+    if header.startswith((b"II*\x00", b"MM\x00*")):
+        return "tiff"
+    if len(header) >= 12 and header[4:8] == b"ftyp" and header[8:12] in {b"avif", b"avis"}:
+        return "avif"
+    return ""
+
+
 def sniff_image_content_type(image_bytes: bytes, fallback: str = "") -> str:
     """Prefer the encoded bytes to relay MIME headers, without re-encoding frames."""
-    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if image_bytes.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
-        return "image/webp"
+    kind = detect_image_kind(image_bytes[:32])
+    if kind in {"gif", "png", "jpeg", "webp"}:
+        return f"image/{kind}"
     return fallback
 
 
@@ -113,29 +155,25 @@ def handle_errors(func: Callable) -> Callable:
     """统一错误处理装饰器"""
     @functools.wraps(func)
     async def wrapper(self, event: AstrMessageEvent, *args, **kwargs) -> AsyncGenerator[Any, None]:
+        def _custom_error_message(exc: Exception, error_kind: str) -> str:
+            custom_builder = getattr(self, "_build_command_error_message", None)
+            if callable(custom_builder):
+                return custom_builder(func.__name__, exc, error_kind=error_kind) or ""
+            return ""
+
         try:
             async for result in func(self, event, *args, **kwargs):
                 yield result
         except asyncio.TimeoutError:
             logger.error(f"[{func.__name__}] 操作超时", exc_info=True)
-            custom_builder = getattr(self, "_build_command_error_message", None)
-            if callable(custom_builder):
-                custom_message = custom_builder(func.__name__, asyncio.TimeoutError(), error_kind="timeout")
-                if custom_message:
-                    yield event.plain_result(custom_message)
-                    return
-            yield event.plain_result(f"{MessageEmoji.ERROR} 操作超时，请稍后重试")
+            custom_message = _custom_error_message(asyncio.TimeoutError(), "timeout")
+            yield event.plain_result(custom_message or f"{MessageEmoji.ERROR} 操作超时，请稍后重试")
         except ValueError as e:
             logger.warning(f"[{func.__name__}] 参数错误: {e}")
             yield event.plain_result(f"{MessageEmoji.ERROR} 参数错误: {str(e)}")
         except Exception as e:
             error_type = type(e).__name__
             logger.error(f"[{func.__name__}] 执行失败 [{error_type}]: {e}", exc_info=True)
-            custom_builder = getattr(self, "_build_command_error_message", None)
-            if callable(custom_builder):
-                custom_message = custom_builder(func.__name__, e, error_kind="exception")
-                if custom_message:
-                    yield event.plain_result(custom_message)
-                    return
-            yield event.plain_result(f"{MessageEmoji.ERROR} 操作失败，请联系管理员")
+            custom_message = _custom_error_message(e, "exception")
+            yield event.plain_result(custom_message or f"{MessageEmoji.ERROR} 操作失败，请联系管理员")
     return wrapper

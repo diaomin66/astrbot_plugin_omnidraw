@@ -15,7 +15,6 @@ from .base import (
     BaseProvider,
     extract_error_message,
     extract_image_url_from_response,
-    MAX_REFERENCE_IMAGES,
     normalize_base_url,
     read_response_text_limited,
     summarize_payload_json_for_log,
@@ -40,25 +39,19 @@ ALLOWED_ASPECT_RATIOS = (
     "1:8",
     "8:1",
 )
+_ASPECT_RATIO_VALUES = tuple(
+    (label, int(label.split(":")[0]) / int(label.split(":")[1]))
+    for label in ALLOWED_ASPECT_RATIOS
+)
+_GEMINI_MODEL_PATH_RE = re.compile(r"/models/[^/]+$", re.IGNORECASE)
+_MODALITIES_SPLIT_RE = re.compile(r"[\s,]+")
+_SIZE_WH_RE = re.compile(r"\s*(\d+)\s*[xX×]\s*(\d+)\s*")
 
 
 class GeminiOfficialProvider(BaseProvider):
     """Call Gemini's native protocol at the configured proxy or Google endpoint."""
 
-    async def _get_image_bytes(self, image_path_or_url: str) -> bytes:
-        image_bytes, _ = await self.read_reference_image(image_path_or_url)
-        return image_bytes
-
-    async def _inline_image_part(self, image_path_or_url: str) -> Dict[str, Any]:
-        image_bytes, mime_type = await self.read_reference_image(image_path_or_url)
-        return {
-            "inlineData": {
-                "mimeType": mime_type,
-                "data": base64.b64encode(image_bytes).decode("ascii"),
-            }
-        }
-
-    def _request_model(self, api_kwargs: Dict[str, Any]) -> str:
+    def _request_model(self) -> str:
         model = str(self.config.model or DEFAULT_GEMINI_MODEL).strip()
         if model.startswith("models/"):
             return model.split("/", 1)[1]
@@ -75,7 +68,7 @@ class GeminiOfficialProvider(BaseProvider):
         model_segment = quote(model, safe="-._~")
         if path.lower().endswith("/models"):
             path += f"/{model_segment}:generateContent"
-        elif re.search(r"/models/[^/]+$", path, re.IGNORECASE):
+        elif _GEMINI_MODEL_PATH_RE.search(path):
             # A model explicitly pinned in the URL takes precedence over the node model.
             path += ":generateContent"
         else:
@@ -95,7 +88,7 @@ class GeminiOfficialProvider(BaseProvider):
         if isinstance(value, (list, tuple)):
             raw_items = value
         else:
-            raw_items = re.split(r"[\s,]+", str(value or ""))
+            raw_items = _MODALITIES_SPLIT_RE.split(str(value or ""))
         items = []
         for item in raw_items:
             text = str(item or "").strip().upper()
@@ -104,18 +97,14 @@ class GeminiOfficialProvider(BaseProvider):
         return items or ["TEXT", "IMAGE"]
 
     def _aspect_ratio_from_size(self, value: Any) -> str:
-        match = re.fullmatch(r"\s*(\d+)\s*[xX×]\s*(\d+)\s*", str(value or ""))
+        match = _SIZE_WH_RE.fullmatch(str(value or ""))
         if not match:
             return ""
         width, height = int(match.group(1)), int(match.group(2))
         if width <= 0 or height <= 0:
             return ""
         ratio = width / height
-        best = min(
-            ALLOWED_ASPECT_RATIOS,
-            key=lambda item: abs(math.log(ratio / (int(item.split(":")[0]) / int(item.split(":")[1])))),
-        )
-        return best
+        return min(_ASPECT_RATIO_VALUES, key=lambda item: abs(math.log(ratio / item[1])))[0]
 
     def _build_generation_config(self, params: Dict[str, Any]) -> Dict[str, Any]:
         modalities = self._pop_any(params, "responseModalities", "response_modalities")
@@ -181,7 +170,7 @@ class GeminiOfficialProvider(BaseProvider):
         return summarize_payload_json_for_log(payload, max_string_length=500)
 
     async def _post_json(self, endpoint: str, headers: Dict[str, str], payload: Dict[str, Any]) -> str:
-        timeout_obj = aiohttp.ClientTimeout(total=self.config.timeout)
+        timeout_obj = aiohttp.ClientTimeout(total=self._effective_submit_timeout())
         logger.info(f"📤 [Gemini原生通道] 请求路径: {summarize_url_for_log(endpoint)}")
         logger.info(f"📤 [Gemini原生通道] 请求体摘要: {summarize_payload_json_for_log(payload)}")
         async with self.session.post(endpoint, json=payload, headers=headers, timeout=timeout_obj) as response:
@@ -205,12 +194,14 @@ class GeminiOfficialProvider(BaseProvider):
 
         ref_images = self.get_reference_images(**kwargs)
         api_kwargs = self.filter_api_kwargs(kwargs)
-        model = self._request_model(api_kwargs)
+        model = self._request_model()
         if not model:
             raise ValueError("Gemini 节点未配置模型名！")
 
         endpoint = self._endpoint(model)
-        loaded_refs = await self.load_reference_images(ref_images, max_images=MAX_REFERENCE_IMAGES)
+        loaded_refs = await self.load_reference_images(
+            ref_images, max_images=self.effective_max_reference_images()
+        )
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": current_key,

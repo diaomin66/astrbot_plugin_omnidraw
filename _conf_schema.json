@@ -207,7 +207,7 @@
           "timeout": {
             "description": "请求超时（秒）",
             "type": "float",
-            "hint": "图片建议 120-300；较慢接口可调高。",
+            "hint": "单次同步请求超时时间；开启异步轮询时也会作为提交阶段上限（图片建议 120-300）。",
             "default": 60
           },
           "default_params": {
@@ -215,6 +215,48 @@
             "type": "text",
             "hint": "该节点每次调用默认带上的参数，语法与指令附加参数一致，例如：--size 3840x2160, --quality max, --background transparent, --output_format png。逗号、分号或换行分隔，新增参数直接写在这里即可。生成时手动传入的同名参数优先；GIF 请求不叠加静态尺寸；仅标准生图与自定义端点会带上除 size 外的参数。",
             "default": ""
+          },
+          "advanced_options": {
+            "description": "异步任务与参考图高级选项",
+            "type": "object",
+            "hint": "大部分标准接口保持默认即可；仅异步生图接口或需先上传参考图换 URL 的中转接口按需展开配置。",
+            "items": {
+              "async_image_task": {
+                "description": "启用异步图片任务轮询",
+                "type": "bool",
+                "hint": "开启后，提交生图若返回 task_id / id 与 pending、queued、in_progress 等状态，将自动轮询直至任务完成；任务一旦受理，轮询超时也不会切换备用节点，避免重复提交。",
+                "default": false
+              },
+              "async_poll_timeout": {
+                "description": "异步轮询总超时（秒）",
+                "type": "float",
+                "hint": "仅异步轮询模式生效；0 表示沿用上方请求超时 timeout。建议异步节点设为 120-300。",
+                "default": 0
+              },
+              "async_poll_path": {
+                "description": "异步轮询查询路径（可选）",
+                "type": "string",
+                "hint": "留空按提交地址自动推导（优先 {提交地址}/{task_id}，404 时依次回退 {API根路径}/tasks/{task_id} 与 /api/tasks/{task_id}）；非标中转可手动填写相对路径、绝对路径或完整 URL，支持 {task_id} 占位符，例如 /v1/tasks/{task_id}。",
+                "default": ""
+              },
+              "reference_image_mode": {
+                "description": "参考图传输方式",
+                "type": "string",
+                "hint": "auto 为默认兼容模式；url_upload 会将本地或 Base64 参考图先上传至 /uploads/images 获取公开 URL，再通过 JSON image_urls 数组传参（适用于不接受 Base64 或 multipart 表单的中转接口，注意本地图会生成公开可访问链接，已有公网 URL 直接透传）；multipart 强制走表单上传。",
+                "options": [
+                  "auto",
+                  "url_upload",
+                  "multipart"
+                ],
+                "default": "auto"
+              },
+              "max_reference_images": {
+                "description": "最大参考图数量",
+                "type": "int",
+                "hint": "0 表示沿用通道默认上限，上限 14；可按模型能力设为 1/3/5/10 等（如 Flux Kontext 为 1，Qwen Image 为 3，GPT-4o 为 5，Seedream 为 10）。",
+                "default": 0
+              }
+            }
           }
         }
       }
@@ -362,6 +404,42 @@
         "hint": "这里用于 AstrBot 原生配置页上传图片。上传并保存后，插件会把文件同步到 active_persona_id 对应的人设参考图组；多个人设的参考图也可在上方人设列表中填写 paths/URL，或到 Pages / 插件配置中管理。",
         "default": [],
         "file_types": ["png", "jpg", "jpeg", "webp", "gif"]
+      },
+      "chibi_config": {
+        "description": "Q版形象（chibi）",
+        "type": "object",
+        "hint": "开启后，请求里出现触发词就自动改用 Q版参考图与 Q版比例提示词；没出现就沿用默认形象。适合同时放了一套正常比例和一套 Q版设定图的用户。",
+        "items": {
+          "enable_chibi": {
+            "description": "启用 Q版形象分流",
+            "type": "bool",
+            "default": false
+          },
+          "chibi_ref_image": {
+            "description": "Q版参考图",
+            "type": "text",
+            "hint": "图片绝对路径或 URL，多张用换行分隔。留空则自动从人设参考图里找文件名含 chibi 或以 -q / _q 结尾的那张。",
+            "default": ""
+          },
+          "chibi_keywords": {
+            "description": "Q版触发词",
+            "type": "string",
+            "hint": "逗号、空格或换行分隔，命中任意一个就切到 Q版。会同时检查画师的画面描述和用户原话。",
+            "default": "Q版,q版,chibi,二头身,三头身,四头身,迷你版,小小只,萌版,团子"
+          },
+          "chibi_prompt": {
+            "description": "Q版追加提示词",
+            "type": "text",
+            "hint": "切到 Q版时追加在画面描述之后，用来压比例和画风。",
+            "default": "Q-version chibi proportions, about two heads tall, big head and small body, rounded and cute"
+          },
+          "chibi_base_prompt": {
+            "description": "Q版基础人设（可选）",
+            "type": "text",
+            "hint": "填了就整套替换人设基础提示词，适合默认人设里写死了「不是Q版」这类互相冲突的描述；留空则只在原人设后追加。",
+            "default": ""
+          }
+        }
       }
     }
   },
@@ -376,9 +454,9 @@
         "default": true
       },
       "use_astrbot_provider": {
-        "description": "使用 AstrBot 当前文本模型",
+        "description": "宿主模型选项（兼容保留）",
         "type": "bool",
-        "hint": "开启后副脑通过 AstrBot 的当前 Chat Provider 生成提示词，不再把图像节点地址拼成 /v1/chat/completions。",
+        "hint": "兼容保留历史配置项；当前提示词优化仍通过下方副脑节点链路调用。",
         "default": false
       },
       "optimizer_style": {
@@ -389,10 +467,11 @@
           "自拍专用极致真实",
           "电影级光影大片",
           "日系插画大师",
+          "日系插画+真实背景",
           "3D 潮玩盲盒",
           "自定义模式"
         ],
-        "hint": "自拍建议使用“自拍专用极致真实”。选择自定义模式时请填写下方自定义风格提示词。",
+        "hint": "自拍建议使用“自拍专用极致真实”；要“人物二次元、背景实拍”的混合效果选“日系插画+真实背景”。选择自定义模式时请填写下方自定义风格提示词。",
         "default": "手机日常原生感"
       },
       "chain_optimizer": {
@@ -441,14 +520,26 @@
   "show_generation_time": {
     "description": "成功后显示生成耗时",
     "type": "bool",
-    "hint": "开启后，/画、宏指令、/自拍 和 /视频 指令成功返回时会附带本次生成耗时。",
+    "hint": "开启后，/画、/gif、宏指令、/自拍 和 /视频 指令成功返回时会附带本次生成耗时。",
     "default": false
   },
   "show_request_model": {
     "description": "成功后显示请求模型",
     "type": "bool",
-    "hint": "开启后，/画、宏指令、/自拍 和 /视频 指令成功返回时会附带实际成功节点使用的模型名。",
+    "hint": "开启后，/画、/gif、宏指令、/自拍 和 /视频 指令成功返回时会附带实际成功节点使用的模型名。",
     "default": false
+  },
+  "send_large_image_as_file": {
+    "description": "超大原图转无损文件发送",
+    "type": "bool",
+    "hint": "开启后，生成的原图体积超过下方阈值时不压缩图片，直接以文件形式发送，避免聊天平台图片大小限制导致发送失败；普通图片发送失败时也会尝试自动转为原图文件重发。",
+    "default": true
+  },
+  "large_image_file_threshold_mb": {
+    "description": "原图转文件体积阈值（MB）",
+    "type": "int",
+    "hint": "仅在开启“超大原图转无损文件发送”时生效，默认 25 MB（最小 1 MB）。超过该体积的原图会直接以无损文件发送。",
+    "default": 25
   },
   "persona_name": {
     "description": "旧版人设名称（兼容字段）",

@@ -589,6 +589,8 @@ class RuntimeConfigKeyTest(unittest.TestCase):
 
         self.assertIn("show_generation_time", config_keys)
         self.assertIn("show_request_model", config_keys)
+        self.assertIn("send_large_image_as_file", config_keys)
+        self.assertIn("large_image_file_threshold_mb", config_keys)
 
     def test_schema_and_pages_offer_gemini_before_custom(self):
         schema = json.loads((PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8"))
@@ -689,15 +691,18 @@ class FakeClientSession:
 
 class PluginImageReturnTest(unittest.IsolatedAsyncioTestCase):
     def _plugin(self):
+        import shutil
+        temp_dir = tempfile.mkdtemp(prefix="omnidraw_plugin_return_")
+        self.addCleanup(shutil.rmtree, temp_dir, True)
         plugin = object.__new__(OmniDrawPlugin)
-        plugin.data_dir = str(PLUGIN_DIR / ".pytest_cache" / "plugin_return")
+        plugin.data_dir = str(Path(temp_dir) / "plugin_return")
         plugin.plugin_config = types.SimpleNamespace(max_batch_count=4)
         plugin.cmd_parser = main_module.CommandParser()
         plugin.prompt_optimizer = types.SimpleNamespace(
             optimize=lambda prompt, count, session=None, **kwargs: self._optimize(prompt, count)
         )
         plugin.persona_manager = types.SimpleNamespace(
-            build_persona_prompt=lambda action: (f"persona base, {action}", {"persona_ref": "persona-default.png"})
+            build_persona_prompt=lambda action, **kwargs: (f"persona base, {action}", {"persona_ref": "persona-default.png"})
         )
         plugin._refresh_from_native_config_if_changed = lambda: None
         plugin._process_and_save_images = self._process_refs
@@ -773,7 +778,7 @@ class PluginImageReturnTest(unittest.IsolatedAsyncioTestCase):
         plugin = self._plugin()
         plugin.plugin_config.persona_ref_images = ["persona-ref.png"]
         plugin.plugin_config.chains = {"selfie": ["selfie_node_1"]}
-        plugin.persona_manager.build_persona_prompt = lambda action: (
+        plugin.persona_manager.build_persona_prompt = lambda action, **kwargs: (
             f"persona base, {action}", {"persona_ref": "safe:persona-ref.png"}
         )
         calls = []
@@ -1306,7 +1311,7 @@ class CommandPendingSendTest(unittest.IsolatedAsyncioTestCase):
             optimize=lambda prompt, count, session=None: self._optimize(prompt, count)
         )
         plugin.persona_manager = types.SimpleNamespace(
-            build_persona_prompt=lambda action: (f"persona base, {action}", {"persona_ref": "persona-default.png"})
+            build_persona_prompt=lambda action, **kwargs: (f"persona base, {action}", {"persona_ref": "persona-default.png"})
         )
         plugin.video_manager = types.SimpleNamespace(background_task_runner=self._video_runner)
         plugin._permission_denied_message = lambda event: ""
@@ -2405,19 +2410,21 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(loaded, native_config)
 
     def test_page_preview_rejects_local_files_outside_plugin_data_dir(self):
-        plugin = object.__new__(OmniDrawPlugin)
-        plugin.data_dir = str(PLUGIN_DIR / ".pytest_cache" / "page_security" / "plugin_data")
-        plugin._page_image_tokens = {}
-        inside = Path(plugin.data_dir) / "persona_refs" / "inside.png"
-        outside = PLUGIN_DIR / ".pytest_cache" / "page_security" / "outside.png"
-        inside.parent.mkdir(parents=True, exist_ok=True)
-        outside.parent.mkdir(parents=True, exist_ok=True)
-        image_bytes = b"\x89PNG\r\n\x1a\n" + b"test-image"
-        inside.write_bytes(image_bytes)
-        outside.write_bytes(image_bytes)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "page_security"
+            plugin = object.__new__(OmniDrawPlugin)
+            plugin.data_dir = str(root / "plugin_data")
+            plugin._page_image_tokens = {}
+            inside = Path(plugin.data_dir) / "persona_refs" / "inside.png"
+            outside = root / "outside.png"
+            inside.parent.mkdir(parents=True, exist_ok=True)
+            outside.parent.mkdir(parents=True, exist_ok=True)
+            image_bytes = b"\x89PNG\r\n\x1a\n" + b"test-image"
+            inside.write_bytes(image_bytes)
+            outside.write_bytes(image_bytes)
 
-        self.assertTrue(plugin._image_ref_for_page(str(inside)).startswith("data:image/png;base64,"))
-        self.assertEqual(plugin._image_ref_for_page(str(outside)), "")
+            self.assertTrue(plugin._image_ref_for_page(str(inside)).startswith("data:image/png;base64,"))
+            self.assertEqual(plugin._image_ref_for_page(str(outside)), "")
 
     def test_quota_reservation_blocks_concurrent_overcommit(self):
         plugin = object.__new__(OmniDrawPlugin)
@@ -2531,58 +2538,60 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(base_module.next_api_key("node-b", ["b1", "b2"], scope=scope), "b2")
 
     def test_cache_cleanup_skips_leased_reference_file(self):
-        plugin = object.__new__(OmniDrawPlugin)
-        plugin.data_dir = str(PLUGIN_DIR / ".pytest_cache" / "lease_security")
-        plugin._cache_lease_lock = threading.RLock()
-        plugin._cache_leases = {}
-        image_path = Path(plugin.data_dir) / "user_refs" / "leased.png"
-        image_path.parent.mkdir(parents=True, exist_ok=True)
-        image_path.write_bytes(b"\x89PNG\r\n\x1a\nleased")
-        item = {
-            "cache_name": "user_refs",
-            "path": str(image_path),
-            "bytes": image_path.stat().st_size,
-            "mtime": image_path.stat().st_mtime,
-        }
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = object.__new__(OmniDrawPlugin)
+            plugin.data_dir = str(Path(tmp) / "lease_security")
+            plugin._cache_lease_lock = threading.RLock()
+            plugin._cache_leases = {}
+            image_path = Path(plugin.data_dir) / "user_refs" / "leased.png"
+            image_path.parent.mkdir(parents=True, exist_ok=True)
+            image_path.write_bytes(b"\x89PNG\r\n\x1a\nleased")
+            item = {
+                "cache_name": "user_refs",
+                "path": str(image_path),
+                "bytes": image_path.stat().st_size,
+                "mtime": image_path.stat().st_mtime,
+            }
 
-        lease = plugin._lease_cache_paths([str(image_path)])
-        result = plugin._delete_cache_files([item], reason="test")
-        self.assertEqual(result["deleted_count"], 0)
-        self.assertTrue(image_path.exists())
+            lease = plugin._lease_cache_paths([str(image_path)])
+            result = plugin._delete_cache_files([item], reason="test")
+            self.assertEqual(result["deleted_count"], 0)
+            self.assertTrue(image_path.exists())
 
-        plugin._release_cache_paths(lease)
-        result = plugin._delete_cache_files([item], reason="test")
-        self.assertEqual(result["deleted_count"], 1)
-        self.assertFalse(image_path.exists())
+            plugin._release_cache_paths(lease)
+            result = plugin._delete_cache_files([item], reason="test")
+            self.assertEqual(result["deleted_count"], 1)
+            self.assertFalse(image_path.exists())
 
     def test_cache_cleanup_rechecks_lease_acquired_after_initial_snapshot(self):
-        plugin = object.__new__(OmniDrawPlugin)
-        plugin.data_dir = str(PLUGIN_DIR / ".pytest_cache" / "lease_race_security")
-        plugin._cache_lease_lock = threading.RLock()
-        plugin._cache_leases = {}
-        image_path = Path(plugin.data_dir) / "user_refs" / "leased-late.png"
-        image_path.parent.mkdir(parents=True, exist_ok=True)
-        image_path.write_bytes(b"\x89PNG\r\n\x1a\nleased-late")
-        item = {
-            "cache_name": "user_refs",
-            "path": str(image_path),
-            "bytes": image_path.stat().st_size,
-            "mtime": image_path.stat().st_mtime,
-        }
-        acquired_lease = []
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = object.__new__(OmniDrawPlugin)
+            plugin.data_dir = str(Path(tmp) / "lease_race_security")
+            plugin._cache_lease_lock = threading.RLock()
+            plugin._cache_leases = {}
+            image_path = Path(plugin.data_dir) / "user_refs" / "leased-late.png"
+            image_path.parent.mkdir(parents=True, exist_ok=True)
+            image_path.write_bytes(b"\x89PNG\r\n\x1a\nleased-late")
+            item = {
+                "cache_name": "user_refs",
+                "path": str(image_path),
+                "bytes": image_path.stat().st_size,
+                "mtime": image_path.stat().st_mtime,
+            }
+            acquired_lease = []
 
-        def delayed_items():
-            acquired_lease.extend(plugin._lease_cache_paths([str(image_path)]))
-            yield item
+            def delayed_items():
+                acquired_lease.extend(plugin._lease_cache_paths([str(image_path)]))
+                yield item
 
-        try:
-            result = plugin._delete_cache_files(delayed_items(), reason="test")
-            self.assertEqual(result["deleted_count"], 0)
-            self.assertEqual(result["skipped_count"], 1)
-            self.assertTrue(image_path.exists())
-        finally:
-            plugin._release_cache_paths(acquired_lease)
-            image_path.unlink(missing_ok=True)
+            try:
+                result = plugin._delete_cache_files(delayed_items(), reason="test")
+                self.assertEqual(result["deleted_count"], 0)
+                self.assertEqual(result["skipped_count"], 1)
+                self.assertTrue(image_path.exists())
+            finally:
+                plugin._release_cache_paths(acquired_lease)
+                image_path.unlink(missing_ok=True)
 
     async def test_video_submit_and_poll_reuse_same_api_key(self):
         provider = ProviderConfig(
@@ -2710,7 +2719,7 @@ class ReliabilityBoundaryRegressionTest(unittest.IsolatedAsyncioTestCase):
             optimize=lambda prompt, count, session=None: self._return_prompts(prompt)
         )
         plugin.persona_manager = types.SimpleNamespace(
-            build_persona_prompt=lambda prompt: (prompt, {})
+            build_persona_prompt=lambda prompt, **kwargs: (prompt, {})
         )
 
         async def cancel_reference_processing(*args, **kwargs):
@@ -3263,6 +3272,223 @@ class ReliabilityBoundaryRegressionTest(unittest.IsolatedAsyncioTestCase):
             ["https://public.example/ref.png", "http://127.0.0.1/private.png"],
         )
         self.assertEqual(len(session.gets), 1)
+
+
+class OversizedImageFileDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def _plugin(self, temp_dir):
+        plugin = OmniDrawPlugin.__new__(OmniDrawPlugin)
+        plugin.data_dir = temp_dir
+        plugin.plugin_config = types.SimpleNamespace(
+            show_generation_time=False,
+            show_request_model=False,
+        )
+        plugin._prune_cache_if_needed = lambda *args, **kwargs: None
+        return plugin
+
+    def test_oversized_data_url_and_local_file_send_as_file_without_compression(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plugin = self._plugin(temp_dir)
+            payload = b"\x89PNG\r\n\x1a\n" + b"A" * 128
+            data_url = "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+
+            original_limit = main_module.MAX_INLINE_IMAGE_BYTES
+            original_file = main_module.File
+
+            class FakeFile:
+                def __init__(self, name="", file="", url=""):
+                    self.name = name
+                    self.file = file
+                    self.url = url
+
+            main_module.MAX_INLINE_IMAGE_BYTES = 64
+            main_module.File = FakeFile
+            try:
+                comp = plugin._create_image_component(data_url)
+                self.assertIsInstance(comp, FakeFile)
+                self.assertTrue(Path(comp.file).is_file())
+                with open(comp.file, "rb") as fh:
+                    self.assertEqual(fh.read(), payload)
+
+                local_comp = plugin._create_image_component(comp.file)
+                self.assertIsInstance(local_comp, FakeFile)
+                self.assertEqual(Path(local_comp.file).resolve(), Path(comp.file).resolve())
+
+                main_module.MAX_INLINE_IMAGE_BYTES = 1024
+                normal_comp = plugin._create_image_component(comp.file)
+                self.assertNotIsInstance(normal_comp, FakeFile)
+            finally:
+                main_module.MAX_INLINE_IMAGE_BYTES = original_limit
+                main_module.File = original_file
+
+    async def test_send_generated_images_falls_back_to_file_on_send_error(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plugin = self._plugin(temp_dir)
+            original_file = main_module.File
+
+            class FakeFile:
+                def __init__(self, name="", file="", url=""):
+                    self.name = name
+                    self.file = file
+                    self.url = url
+
+            class FakeEvent:
+                def __init__(self):
+                    self.sent = []
+                    self.calls = 0
+
+                def chain_result(self, components):
+                    return list(components)
+
+                async def send(self, chain):
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise RuntimeError("highway upload error_code=323")
+                    self.sent.append(chain)
+
+            event = FakeEvent()
+            main_module.File = FakeFile
+            try:
+                sent = await plugin._send_generated_images(
+                    event,
+                    ["https://cdn.example.com/poster_8k.png"],
+                    include_metadata=False,
+                )
+            finally:
+                main_module.File = original_file
+
+            self.assertEqual(sent, 1)
+            self.assertEqual(len(event.sent), 1)
+            self.assertEqual(len(event.sent[0]), 1)
+            self.assertIsInstance(event.sent[0][0], FakeFile)
+            self.assertEqual(event.sent[0][0].name, "poster_8k.png")
+            self.assertEqual(event.sent[0][0].url, "https://cdn.example.com/poster_8k.png")
+
+    def test_large_image_file_config_defaults_and_normalization(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            default_cfg = PluginConfig.from_dict({}, temp_dir, cleanup_persona_refs=False)
+            self.assertTrue(default_cfg.send_large_image_as_file)
+            self.assertEqual(default_cfg.large_image_file_threshold_mb, 25)
+
+            raw_custom = {
+                "send_large_image_as_file": "false",
+                "large_image_file_threshold_mb": 0,
+            }
+            custom_cfg = PluginConfig.from_dict(raw_custom, temp_dir, cleanup_persona_refs=False)
+            self.assertFalse(custom_cfg.send_large_image_as_file)
+            self.assertEqual(custom_cfg.large_image_file_threshold_mb, 1)
+            self.assertFalse(raw_custom["send_large_image_as_file"])
+            self.assertEqual(raw_custom["large_image_file_threshold_mb"], 1)
+
+            raw_invalid = {
+                "send_large_image_as_file": "1",
+                "large_image_file_threshold_mb": "not-a-number",
+            }
+            invalid_cfg = PluginConfig.from_dict(raw_invalid, temp_dir, cleanup_persona_refs=False)
+            self.assertTrue(invalid_cfg.send_large_image_as_file)
+            self.assertEqual(invalid_cfg.large_image_file_threshold_mb, 25)
+
+        plugin = OmniDrawPlugin.__new__(OmniDrawPlugin)
+        self.assertFalse(plugin._has_config_payload({}))
+        self.assertFalse(plugin._has_config_payload({
+            "send_large_image_as_file": True,
+            "large_image_file_threshold_mb": 25,
+        }))
+        self.assertTrue(plugin._has_config_payload({"send_large_image_as_file": False}))
+        self.assertTrue(plugin._has_config_payload({"large_image_file_threshold_mb": 10}))
+
+    async def test_large_image_file_switch_and_threshold_control_delivery(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plugin = self._plugin(temp_dir)
+            sample = Path(temp_dir) / "poster.png"
+            sample.write_bytes(b"\x89PNG\r\n\x1a\n" + b"X" * 32)
+            original_file = main_module.File
+
+            class FakeFile:
+                def __init__(self, name="", file="", url=""):
+                    self.name = name
+                    self.file = file
+                    self.url = url
+
+            class AlwaysFailEvent:
+                def chain_result(self, components):
+                    return list(components)
+
+                async def send(self, chain):
+                    raise RuntimeError("highway upload error_code=323")
+
+            main_module.File = FakeFile
+            try:
+                plugin.plugin_config = types.SimpleNamespace(
+                    show_generation_time=False,
+                    show_request_model=False,
+                    send_large_image_as_file=True,
+                    large_image_file_threshold_mb=10,
+                )
+                under_limit = plugin._local_image_or_file_component(str(sample), file_size=10 * 1024 * 1024)
+                over_limit = plugin._local_image_or_file_component(str(sample), file_size=10 * 1024 * 1024 + 1)
+                self.assertNotIsInstance(under_limit, FakeFile)
+                self.assertIsInstance(over_limit, FakeFile)
+
+                plugin.plugin_config = types.SimpleNamespace(
+                    show_generation_time=False,
+                    show_request_model=False,
+                    send_large_image_as_file=False,
+                    large_image_file_threshold_mb=1,
+                )
+                disabled_comp = plugin._local_image_or_file_component(str(sample), file_size=30 * 1024 * 1024)
+                self.assertNotIsInstance(disabled_comp, FakeFile)
+
+                with self.assertRaisesRegex(RuntimeError, "error_code=323"):
+                    await plugin._send_generated_images(
+                        AlwaysFailEvent(),
+                        ["https://cdn.example.com/poster_8k.png"],
+                        include_metadata=False,
+                    )
+            finally:
+                main_module.File = original_file
+
+    def test_guess_image_content_type_strips_query_string_in_base_module(self):
+        self.assertEqual(
+            base_module.guess_image_content_type("https://cdn.example.com/ref.jpg?token=abc&sig=1"),
+            "image/jpeg",
+        )
+
+    def test_custom_endpoint_json_payload_respects_more_than_three_refs(self):
+        provider = CustomEndpointProvider(
+            ProviderConfig(
+                id="custom-5",
+                api_type="custom_endpoint",
+                base_url="https://api.example.com/v1/images/generations",
+                api_keys=["sk-test"],
+                model="test-model",
+                timeout=60.0,
+                max_reference_images=5,
+            ),
+            session=None,
+        )
+        encoded = [f"data:image/png;base64,img{i}" for i in range(1, 6)]
+        payload = provider._build_image_json_payload("prompt", encoded, {})
+        self.assertEqual(payload["image"], encoded[0])
+        self.assertEqual(payload["image4"], encoded[3])
+        self.assertEqual(payload["image5"], encoded[4])
+
+    def test_persona_manager_honors_explicit_chibi_ref_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            normal_ref = Path(tmp) / "normal.png"
+            chibi_ref = Path(tmp) / "cute_small.png"
+            normal_ref.write_bytes(b"\x89PNG\r\n\x1a\nnormal")
+            chibi_ref.write_bytes(b"\x89PNG\r\n\x1a\nchibi")
+            config = types.SimpleNamespace(
+                persona_base_prompt="base",
+                chibi_base_prompt="",
+                chibi_prompt="chibi style",
+                persona_ref_image=str(normal_ref),
+                persona_ref_images=[str(normal_ref)],
+                chibi_ref_image=str(chibi_ref),
+            )
+            manager = main_module.PersonaManager(config)
+            _, extra = manager.build_persona_prompt("smile", chibi=True)
+            self.assertEqual(extra.get("persona_ref"), str(chibi_ref))
 
 
 if __name__ == "__main__":
