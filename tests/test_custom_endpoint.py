@@ -2185,7 +2185,7 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
 
         plugin.raw_config = plugin._clean_runtime_config(legacy_config)
         self.assertEqual(plugin.raw_config["providers"][0]["api_keys"], "legacy-image-secret")
-        self.assertEqual(plugin.raw_config["video_providers"][0]["api_keys"], ["legacy-video-secret"])
+        self.assertEqual(plugin.raw_config["video_providers"][0]["api_keys"], "legacy-video-secret")
         self.assertNotIn("API密钥", plugin.raw_config["providers"][0])
         self.assertNotIn("API密钥", plugin.raw_config["video_providers"][0])
 
@@ -2206,7 +2206,7 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
             "providers": [{"id": "image-node", "api_keys": [], "API密钥": "stale-secret"}],
         })
 
-        self.assertEqual(cleaned["providers"][0]["api_keys"], [])
+        self.assertEqual(cleaned["providers"][0]["api_keys"], "")
         self.assertNotIn("API密钥", cleaned["providers"][0])
 
     def test_command_error_message_redacts_sensitive_exception_text(self):
@@ -2378,7 +2378,9 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
 
             loaded = plugin._load_initial_config({})
 
-        self.assertEqual(loaded, persisted_config)
+        self.assertEqual(loaded, {
+            "providers": [{"id": "node_1", "api_keys": "secret-key"}],
+        })
 
     def test_newer_native_config_with_payload_replaces_persisted_payload_at_startup(self):
         plugin = object.__new__(OmniDrawPlugin)
@@ -2402,7 +2404,9 @@ class SecurityAndLimitRegressionTest(unittest.IsolatedAsyncioTestCase):
 
             loaded = plugin._load_initial_config(native_config)
 
-        self.assertEqual(loaded, native_config)
+        self.assertEqual(loaded, {
+            "providers": [{"id": "native-node", "api_keys": "native-secret"}],
+        })
 
     def test_page_preview_rejects_local_files_outside_plugin_data_dir(self):
         plugin = object.__new__(OmniDrawPlugin)

@@ -470,6 +470,7 @@ def _normalize_provider_configs(config_dict: Dict[str, Any], key: str, is_video:
             continue
         raw_provider["id"] = provider.id
         raw_provider["api_type"] = provider.api_type
+        raw_provider["api_keys"] = "\n".join(provider.api_keys)
         raw_provider["model"] = provider.model
         raw_provider["available_models"] = list(provider.available_models)
         raw_provider["default_params"] = provider.default_params

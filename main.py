@@ -418,6 +418,8 @@ class OmniDrawPlugin(Star):
                         if legacy_key in provider:
                             provider["api_keys"] = provider[legacy_key]
                             break
+                if "api_keys" in provider:
+                    provider["api_keys"] = "\n".join(self._api_key_lines(provider.get("api_keys", "")))
                 for legacy_key in LEGACY_PROVIDER_API_KEY_KEYS:
                     provider.pop(legacy_key, None)
 
@@ -612,6 +614,8 @@ class OmniDrawPlugin(Star):
                 if isinstance(item, dict):
                     item = copy.deepcopy(item)
                     item["__template_key"] = str(item.get("__template_key") or template_key)
+                    if template_key in ("image_provider", "video_provider") and "api_keys" in item:
+                        item["api_keys"] = "\n".join(self._api_key_lines(item.get("api_keys", "")))
                 marked.append(item)
             return marked
 
