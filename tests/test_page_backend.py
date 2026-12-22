@@ -696,6 +696,90 @@ class PageBackendTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(scheduler.done())
         self.assertIsNone(self.plugin._cache_cleanup_task)
 
+    async def test_startup_normalizes_legacy_list_api_keys_to_strings_in_native_and_persisted_configs(self):
+        legacy_root = self.root / "legacy-list-api-keys"
+        legacy_data_dir = legacy_root / "plugin_data"
+        legacy_seed = {
+            "providers": [
+                {
+                    "id": "image-node-1",
+                    "api_type": "openai_image",
+                    "base_url": "https://api.example.com/v1",
+                    "model": "gpt-image-1",
+                    "api_keys": ["sk-image-1111", "sk-image-2222"],
+                },
+                {
+                    "id": "image-node-2",
+                    "api_type": "openai_image",
+                    "base_url": "https://api.example.com/v1",
+                    "model": "gpt-image-1",
+                    "api_keys": [],
+                },
+            ],
+            "video_providers": [
+                {
+                    "id": "video-node-1",
+                    "api_type": "async_task",
+                    "base_url": "https://video.example.com/v1",
+                    "model": "veo",
+                    "api_keys": ["sk-video-3333"],
+                },
+            ],
+        }
+        legacy_root.mkdir(parents=True, exist_ok=True)
+        legacy_native = NativeConfig(legacy_root / "native-config.json", legacy_seed)
+        with patch.object(fixtures.OmniDrawPlugin, "_resolve_data_dir", return_value=str(legacy_data_dir)):
+            legacy_plugin = fixtures.OmniDrawPlugin(PageContext(), legacy_native)
+        try:
+            self.assertEqual(legacy_plugin.raw_config["providers"][0]["api_keys"], "sk-image-1111\nsk-image-2222")
+            self.assertEqual(legacy_plugin.raw_config["providers"][1]["api_keys"], "")
+            self.assertEqual(legacy_plugin.raw_config["video_providers"][0]["api_keys"], "sk-video-3333")
+            self.assertEqual(legacy_plugin.plugin_config.providers[0].api_keys, ["sk-image-1111", "sk-image-2222"])
+            self.assertEqual(legacy_plugin.plugin_config.providers[1].api_keys, [])
+            self.assertEqual(legacy_plugin.plugin_config.video_providers[0].api_keys, ["sk-video-3333"])
+
+            persisted = json.loads(Path(legacy_plugin.config_path).read_text(encoding="utf-8"))
+            self.assertEqual(persisted["providers"][0]["api_keys"], "sk-image-1111\nsk-image-2222")
+            self.assertEqual(persisted["providers"][1]["api_keys"], "")
+            self.assertEqual(persisted["video_providers"][0]["api_keys"], "sk-video-3333")
+
+            saved_native = json.loads(Path(legacy_native.config_path).read_text(encoding="utf-8"))
+            self.assertEqual(saved_native["providers"][0]["api_keys"], "sk-image-1111\nsk-image-2222")
+            self.assertEqual(saved_native["providers"][1]["api_keys"], "")
+            self.assertEqual(saved_native["video_providers"][0]["api_keys"], "sk-video-3333")
+
+            # Defensive fallback: even if raw_config holds a list directly, native sync emits strings.
+            legacy_plugin.raw_config["providers"][0]["api_keys"] = ["sk-fallback-1", "sk-fallback-2"]
+            native_payload = legacy_plugin._config_for_native_page()
+            self.assertEqual(native_payload["providers"][0]["api_keys"], "sk-fallback-1\nsk-fallback-2")
+        finally:
+            await legacy_plugin.terminate()
+
+    async def test_startup_from_legacy_persisted_list_api_keys_normalizes_native_config(self):
+        legacy_root = self.root / "legacy-persisted-list"
+        legacy_data_dir = legacy_root / "plugin_data"
+        legacy_data_dir.mkdir(parents=True, exist_ok=True)
+        persisted_path = legacy_data_dir / "omnidraw_persist_config.json"
+        persisted_path.write_text(json.dumps({
+            "providers": [{
+                "id": "persisted-node",
+                "api_type": "openai_image",
+                "base_url": "https://api.example.com/v1",
+                "model": "gpt-image-1",
+                "api_keys": ["sk-persisted-1", "sk-persisted-2"],
+            }],
+        }), encoding="utf-8")
+        empty_native = NativeConfig(legacy_root / "native-config.json", {})
+        with patch.object(fixtures.OmniDrawPlugin, "_resolve_data_dir", return_value=str(legacy_data_dir)):
+            legacy_plugin = fixtures.OmniDrawPlugin(PageContext(), empty_native)
+        try:
+            saved_native = json.loads(Path(empty_native.config_path).read_text(encoding="utf-8"))
+            self.assertEqual(saved_native["providers"][0]["api_keys"], "sk-persisted-1\nsk-persisted-2")
+            saved_persisted = json.loads(persisted_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_persisted["providers"][0]["api_keys"], "sk-persisted-1\nsk-persisted-2")
+        finally:
+            await legacy_plugin.terminate()
+
 
 if __name__ == "__main__":
     unittest.main()
